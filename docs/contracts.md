@@ -226,6 +226,46 @@ For testing, create accounts on testnet:
 2. Fund via [Stellar Testnet Friendbot](https://friendbot.stellar.org)
 3. Or use FacilPay's `fundTestnet()` if you have a test API key
 
+## Escrow Contract (Wallet Flow)
+
+`EscrowContract` supports the same unsigned-transaction flow as the other contract bindings.
+
+```ts
+import { EscrowContract } from '@facilpay/sdk/contracts';
+
+const escrow = new EscrowContract({
+  contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
+  network: 'testnet',
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+});
+
+// Build an unsigned transaction for the depositor's wallet to sign
+const tx = await escrow.buildCreate({
+  depositor: depositorAddress,
+  beneficiary: beneficiaryAddress,
+  arbiter: arbiterAddress,
+  amount: 100_0000000n,
+  token: tokenContractId,
+  deadline: 0,
+});
+
+const signedXdr = await wallet.signTransaction(tx.toXDR(), {
+  networkPassphrase: escrow.networkPassphrase,
+});
+const result = await escrow.submit(signedXdr);
+```
+
+Release, refund, and dispute use the same pattern:
+
+```ts
+const releaseTx = await escrow.buildRelease({ escrowId: 'escrow-1', signer: arbiterAddress });
+const refundTx = await escrow.buildRefund({ escrowId: 'escrow-1', signer: arbiterAddress });
+const disputeTx = await escrow.buildDispute({ escrowId: 'escrow-1', signer: depositorAddress });
+```
+
+For server-side or test flows where you hold a `Keypair`, the existing
+`create`, `release`, `refund`, and `dispute` methods still work and sign + submit internally.
+
 ## Common Errors
 
 ### Missing Trustline
