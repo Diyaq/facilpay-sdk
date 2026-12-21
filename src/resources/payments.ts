@@ -318,6 +318,41 @@ export class Payments {
   }
 
   /**
+   * Stream a CSV export of payments without buffering the full response.
+   *
+   * The timeout applies until response headers are received; once streaming
+   * begins the timer is cleared so large exports can be consumed. Pass
+   * `options.signal` to cancel the stream at any time.
+   *
+   * `GET /v1/payments/export`
+   *
+   * @param params - Optional status, date range and merchant filters.
+   * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
+   * @returns A readable byte stream of the CSV payload.
+   * @throws {FacilPayAPIError} When the API rejects the request.
+   * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
+   */
+  exportStream(
+    params?: ExportPaymentsParams,
+    options?: PaymentsRequestOptions,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
+    const base = withTestMode(options);
+    return this.http.requestStream({
+      method: 'GET',
+      path: '/v1/payments/export',
+      ...base,
+      query: normalized ? ({ ...normalized } as any) : undefined,
+    });
+  }
+
+  /**
    * Retrieve the timeline of a payment.
    *
    * `GET /v1/payments/:id/timeline`
