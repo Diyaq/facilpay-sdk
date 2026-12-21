@@ -1,4 +1,4 @@
-import { FacilPayConnectionError, FacilPayError, createApiError } from './errors';
+import { FacilPayConnectionError, FacilPayError, FacilPayTimeoutError, FacilPayAbortError, createApiError } from './errors';
 import { detectRuntime, VERSION, clientUserAgent } from './version';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
@@ -516,10 +516,10 @@ export class HttpClient {
         });
         cleanupAttempt();
         if (timedOut) {
-          throw new FacilPayConnectionError(`Request timed out after ${timeout}ms`, error);
+          throw new FacilPayTimeoutError(timeout, error);
         }
         if (error instanceof Error && error.name === 'AbortError') {
-          throw new FacilPayConnectionError('Request was aborted', error);
+          throw new FacilPayAbortError(error);
         }
         throw new FacilPayConnectionError('Network request failed', error);
       }

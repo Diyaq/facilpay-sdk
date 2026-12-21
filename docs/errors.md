@@ -14,6 +14,8 @@ Every error the SDK throws is an instance of `FacilPayError`, so one `instanceof
 FacilPayError                         code?
 ├── FacilPayValidationError           code?            (client-side, no request sent)
 ├── FacilPayConnectionError           cause?           (network failure, timeout, abort)
+│   ├── FacilPayTimeoutError          timeoutMs, cause (request exceeded timeout)
+│   └── FacilPayAbortError            cause            (caller aborted the request)
 ├── FacilPayAPIError                  status, requestId?, correlationId?, body?, details
 └── FacilPaySignatureVerificationError                 (webhook signature checks)
 ```
@@ -23,6 +25,8 @@ FacilPayError                         code?
 | `FacilPayError`                      | Base class. Also thrown directly for SDK-level failures, e.g. invalid recurring payment state transitions (`code: 'recurring_payment_invalid_state'`). | `message`, `code`                              |
 | `FacilPayValidationError`            | Parameters fail client-side validation **before any request is made**: invalid idempotency key (`code: 'invalid_idempotency_key'`), invalid payment amount/currency/metadata/splits, missing Stellar parameters, `fundTestnet` with a live key. | `message`, `code`                              |
 | `FacilPayConnectionError`            | The API could not be reached: DNS/network failure, the request exceeded its `timeout`, or it was aborted through an `AbortSignal`. | `message`, `cause` (the original error)        |
+| `FacilPayTimeoutError`               | The request exceeded its configured timeout. Subclass of `FacilPayConnectionError`. | `message`, `timeoutMs`, `cause` |
+| `FacilPayAbortError`                 | The request was aborted by the caller (`AbortSignal`). Subclass of `FacilPayConnectionError`. | `message`, `cause` |
 | `FacilPayAPIError`                   | The API answered with a non-2xx status.                                                   | `status`, `requestId`, `correlationId`, `body`, `details` |
 | `FacilPaySignatureVerificationError` | A webhook signature header is missing, malformed, stale, or does not match the secret(s). | `message`                                      |
 
@@ -35,6 +39,8 @@ import {
   FacilPayError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
+  FacilPayTimeoutError,
+  FacilPayAbortError,
 } from '@facilpay/sdk';
 ```
 
@@ -53,7 +59,9 @@ When the API responds with a non-2xx status, the SDK throws a `FacilPayAPIError`
 | 422    | Validation failed, or idempotency key reused with another body  | `FacilPayAPIError` | No                                             |
 | 429    | Rate limited (`Retry-After` header is honored)                  | `FacilPayAPIError` | Yes\*                                          |
 | 5xx    | Server-side error                                               | `FacilPayAPIError` | Yes\*                                          |
-| —      | Network failure, timeout or abort                               | `FacilPayConnectionError` | Network failures and timeouts: yes\*; caller aborts: no |
+| —      | Network failure (DNS/socket/reset)                              | `FacilPayConnectionError` | Yes\*                                          |
+| —      | Request timeout                                                 | `FacilPayTimeoutError` | Yes\*                                          |
+| —      | Caller aborted the request                                      | `FacilPayAbortError` | No                                             |
 | —      | Bad parameters caught by the SDK                                | `FacilPayValidationError` | No (nothing was sent)                   |
 | —      | Webhook signature mismatch                                      | `FacilPaySignatureVerificationError` | No                           |
 
@@ -106,8 +114,16 @@ try {
     // Your input is wrong. Fix the parameters; retrying will not help.
     return badRequest(err.message);
   }
+  if (err instanceof FacilPayTimeoutError) {
+    // The request timed out. The SDK already retried; retry later with the same idempotency key.
+    return scheduleRetry(order);
+  }
+  if (err instanceof FacilPayAbortError) {
+    // Your code aborted the request; decide whether to retry based on your own signal.
+    throw err;
+  }
   if (err instanceof FacilPayConnectionError) {
-    // The SDK already retried. Safe to retry later with the same idempotency key.
+    // Network failure. The SDK already retried. Safe to retry later with the same idempotency key.
     return scheduleRetry(order);
   }
   if (err instanceof FacilPayAPIError) {

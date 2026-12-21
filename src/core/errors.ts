@@ -51,6 +51,29 @@ export class FacilPayConnectionError extends FacilPayError {
 }
 
 /**
+ * Thrown when a request exceeds its configured timeout.
+ */
+export class FacilPayTimeoutError extends FacilPayConnectionError {
+  public readonly timeoutMs: number;
+
+  constructor(timeoutMs: number, cause?: unknown) {
+    super(`Request timed out after ${timeoutMs}ms`, cause);
+    this.name = 'FacilPayTimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * Thrown when a request is aborted by the caller.
+ */
+export class FacilPayAbortError extends FacilPayConnectionError {
+  constructor(cause?: unknown) {
+    super('Request was aborted', cause);
+    this.name = 'FacilPayAbortError';
+  }
+}
+
+/**
  * Thrown when a webhook signature is missing, malformed, or does not match
  * the expected HMAC digest for the provided secret(s).
  */
