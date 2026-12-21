@@ -30,6 +30,7 @@ export interface FacilPayOptions extends HttpClientOptions {
 export interface FacilPayOverrideOptions {
   timeout?: number;
   maxRetries?: number;
+  totalTimeout?: number;
   apiKey?: string;
   headers?: Record<string, string>;
 }
@@ -66,7 +67,7 @@ function detectEnvironment(apiKey: string): FacilPayEnvironment {
 }
 
 function validateOptions(options: FacilPayOptions): void {
-  const { timeout, maxRetries, baseUrl } = options;
+  const { timeout, maxRetries, totalTimeout, baseUrl } = options;
 
   if (timeout !== undefined) {
     if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
@@ -80,6 +81,14 @@ function validateOptions(options: FacilPayOptions): void {
     if (typeof maxRetries !== 'number' || !Number.isInteger(maxRetries) || maxRetries < 0) {
       throw new FacilPayError(
         `Invalid \`maxRetries\` option: expected a non-negative integer, received ${String(maxRetries)}.`,
+      );
+    }
+  }
+
+  if (totalTimeout !== undefined) {
+    if (typeof totalTimeout !== 'number' || !Number.isFinite(totalTimeout) || totalTimeout <= 0) {
+      throw new FacilPayError(
+        `Invalid \`totalTimeout\` option: expected a positive number of milliseconds, received ${String(totalTimeout)}.`,
       );
     }
   }
@@ -185,6 +194,9 @@ export class FacilPay {
     }
     if (overrides.maxRetries !== undefined) {
       nextOptions.maxRetries = overrides.maxRetries;
+    }
+    if (overrides.totalTimeout !== undefined) {
+      nextOptions.totalTimeout = overrides.totalTimeout;
     }
     if (overrides.apiKey !== undefined) {
       nextOptions.apiKey = overrides.apiKey;

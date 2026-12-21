@@ -26,6 +26,7 @@ const facilpay = new FacilPay({
 | `version`         | `string`                 | SDK version (e.g. `'0.1.0'`)             | `'0.1.0'`                                   |
 | `timeout`         | `number` (ms)            | `30000`                                  | `10_000`                                    |
 | `maxRetries`      | `number`                 | `2`                                      | `0` (disable retries)                       |
+| `totalTimeout`    | `number` (ms)            | unset (no total budget)                  | `15_000`                                    |
 | `fetch`           | `typeof fetch`           | `globalThis.fetch`                       | `proxyFetch`                                |
 | `headers`         | `Record<string, string>` | `{}`                                     | `{ 'X-Correlation-Id': 'checkout' }`        |
 | `logger`          | `Logger`                 | `console` when `FACILPAY_LOG=debug`, else none | `console`                             |
@@ -68,6 +69,16 @@ Non-idempotent requests (`POST`/`PUT`/`PATCH`/`DELETE`) are only retried when
 an `Idempotency-Key` is present. Set `0` to disable retries. It can be
 overridden per call with the `maxRetries` request option. It must be a
 non-negative integer.
+
+### `totalTimeout`
+
+An overall time budget in milliseconds for a single SDK call, covering all
+attempts and the backoff sleeps between them. When the budget is exhausted,
+the last error is thrown. If the next backoff delay would push the request
+past the budget, no retry is started and the last error is thrown instead.
+When unset, there is no total budget (current behaviour). It can be overridden
+per call with the `totalTimeout` request option. It must be a positive,
+finite number.
 
 ### `fetch`
 

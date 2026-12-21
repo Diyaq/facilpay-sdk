@@ -1,4 +1,6 @@
-import { FacilPayConnectionError, FacilPayError, createApiError } from './errors';
+import { FacilPayAPIError, FacilPayConnectionError, FacilPayError } from './errors';
+import { generateIdempotencyKey, validateIdempotencyKey } from './idempotency';
+import { paginate, type PageEnvelope, type PagePromise } from './pagination';
 import { detectRuntime, VERSION, clientUserAgent } from './version';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
@@ -31,6 +33,11 @@ export interface RequestOptions<TBody = unknown> {
    * Maximum retries for this request. Overrides the client-level `maxRetries`.
    */
   maxRetries?: number;
+  /**
+   * Overall time budget (ms) for the whole request, including all attempts
+   * and backoff sleeps. When exceeded, the last error is thrown.
+   */
+  totalTimeout?: number;
 }
 
 /**
@@ -74,6 +81,11 @@ export interface HttpClientOptions {
    * `DELETE`) are only retried when an `Idempotency-Key` is present.
    */
   maxRetries?: number;
+  /**
+   * Overall time budget (ms) for a request across all attempts and backoff
+   * sleeps. When unset, no total budget is enforced (current behaviour).
+   */
+  totalTimeout?: number;
 }
 
 export interface HttpResponse<T> {
@@ -147,23 +159,6 @@ function getEnvironmentLogger(): Logger | undefined {
   };
   if (detectRuntime() !== 'node' || g.process?.env?.FACILPAY_LOG !== 'debug') return undefined;
   return console;
-}
-
-/**
- * Resolve the message for a failed response, preferring the API's own
- * `message` field when the body carries one.
- */
-function extractErrorMessage(body: unknown, status: number): string {
-  if (typeof body === 'string' && body.length > 0) {
-    return body;
-  }
-  if (body !== null && typeof body === 'object') {
-    const message = (body as { message?: unknown }).message;
-    if (typeof message === 'string' && message.length > 0) {
-      return message;
-    }
-  }
-  return `Request failed with status ${status}`;
 }
 
 function responseHeadersToObject(headers: Headers): Record<string, string> {
@@ -286,6 +281,7 @@ export class HttpClient {
   readonly version: string;
   readonly timeout: number;
   readonly maxRetries: number;
+  readonly totalTimeout?: number;
   private readonly apiKey?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
@@ -296,6 +292,7 @@ export class HttpClient {
     this.version = options.version ?? VERSION;
     this.timeout = options.timeout ?? DEFAULT_TIMEOUT;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.totalTimeout = options.totalTimeout;
     this.apiKey = options.apiKey;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
@@ -337,6 +334,20 @@ export class HttpClient {
     }
   }
 
+  private isRetryableRequest(
+    method: HttpMethod,
+    headers: Record<string, string>,
+    idempotencyKey?: string,
+  ): boolean {
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+    // Non-idempotent methods are only retried when an idempotency key is present.
+    if (idempotencyKey) return true;
+    const hasIdempotencyHeader = Object.keys(headers).some(
+      (k) => k.toLowerCase() === 'idempotency-key',
+    );
+    return hasIdempotencyHeader;
+  }
+
   async request<T = unknown, TBody = unknown>(
     options: RequestOptions<TBody>,
   ): Promise<HttpResponse<T>> {
@@ -352,6 +363,7 @@ export class HttpClient {
       responseType = 'json',
       timeout = this.timeout,
       maxRetries = this.maxRetries,
+      totalTimeout = this.totalTimeout,
     } = options;
 
     // Resolve the idempotency key once per logical request so that retries of
@@ -374,34 +386,40 @@ export class HttpClient {
     );
     const canRetryRequest = this.isRetryableRequest(method, requestHeaders, idempotencyKey);
     const startedAt = Date.now();
+    const deadline = totalTimeout !== undefined ? startedAt + totalTimeout : undefined;
 
-    let responseStatus: number | undefined;
-    let requestId: string | undefined;
-    let responseHeaders: Record<string, string> | undefined;
-    let responseBody: unknown;
+    let lastError: unknown;
 
-    try {
-      const response = await this.fetchImpl(url, {
-        method,
-        headers: requestHeaders,
-        body: serializeBody(body),
-        signal: controller.signal,
-      });
-
-      responseStatus = response.status;
-      responseHeaders = responseHeadersToObject(response.headers);
-      requestId = response.headers.get('x-request-id') ?? undefined;
-      const correlationId = response.headers.get('x-correlation-id') ?? undefined;
-      responseBody = await this.parseBody(response, responseType);
-
-      if (!response.ok) {
-        throw createApiError(response.status, {
-          body: responseBody,
-          requestId,
-          correlationId,
-          retryAfter: parseRetryAfter(response.headers),
-        });
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+      const remaining = deadline !== undefined ? deadline - Date.now() : undefined;
+      if (remaining !== undefined && remaining <= 0) {
+        if (lastError instanceof Error) throw lastError;
+        throw new FacilPayConnectionError(`Request exceeded total timeout of ${totalTimeout}ms`);
       }
+
+      const attemptTimeout = remaining !== undefined ? Math.min(timeout, remaining) : timeout;
+      if (attemptTimeout <= 0) {
+        if (lastError instanceof Error) throw lastError;
+        throw new FacilPayConnectionError(`Request exceeded total timeout of ${totalTimeout}ms`);
+      }
+
+      const controller = new AbortController();
+      let timedOut = false;
+      const onExternalAbort = (): void => {
+        controller.abort(signal?.reason);
+      };
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort(signal.reason);
+        } else {
+          signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException('The operation was aborted.', 'AbortError'));
+      }, attemptTimeout);
+
       const cleanupAttempt = (): void => {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onExternalAbort);
@@ -427,24 +445,48 @@ export class HttpClient {
         responseBody = await this.parseBody(response, responseType);
 
         if (!response.ok) {
+          const error = new FacilPayAPIError(
+            `Request failed with status ${response.status}`,
+            {
+              status: response.status,
+              body: responseBody,
+              requestId,
+              correlationId: responseCorrelationId,
+            },
+          );
+
           if (
             attempt <= maxRetries &&
             canRetryRequest &&
             isRetryableStatus(response.status, responseBody)
           ) {
+            lastError = error;
             const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
             const delayMs = getRetryDelayMs(attempt, retryAfterMs);
+            const remainingBeforeSleep = deadline !== undefined ? deadline - Date.now() : undefined;
+            if (remainingBeforeSleep !== undefined && delayMs > remainingBeforeSleep) {
+              cleanupAttempt();
+              throw lastError;
+            }
             cleanupAttempt();
             await sleep(delayMs, signal);
             continue;
           }
-          throw new FacilPayError(
-            `Request failed with status ${response.status}`,
-            response.status,
-            responseBody,
+
+          this.logRequest('error', {
+            method,
+            path,
+            query,
+            status: responseStatus,
+            durationMs: Date.now() - startedAt,
+            attempt,
             requestId,
-            responseCorrelationId,
-          );
+            request: { headers: requestHeaders, body },
+            response: { headers: responseHeaders, body: responseBody },
+            error: error.message,
+          });
+          cleanupAttempt();
+          throw error;
         }
 
         this.logRequest('debug', {
@@ -460,8 +502,19 @@ export class HttpClient {
         });
         const data = responseBody as T;
         cleanupAttempt();
-        return { data, status: response.status, headers: response.headers, requestId, correlationId: responseCorrelationId };
+        return {
+          data,
+          status: response.status,
+          headers: response.headers,
+          requestId,
+          correlationId: responseCorrelationId,
+        };
       } catch (error) {
+        if (error instanceof FacilPayAPIError) {
+          // already logged/thrown above for non-retryable; this is just in case
+          cleanupAttempt();
+          throw error;
+        }
         if (error instanceof FacilPayError) {
           this.logRequest('error', {
             method,
@@ -478,16 +531,44 @@ export class HttpClient {
           cleanupAttempt();
           throw error;
         }
+
         const abortedByCaller =
           signal?.aborted === true ||
           (error instanceof Error && error.name === 'AbortError' && !timedOut);
-        if (!abortedByCaller && attempt <= maxRetries && canRetryRequest) {
-          // Network error or client-side timeout: safe to retry with backoff.
+        if (abortedByCaller) {
+          this.logRequest('error', {
+            method,
+            path,
+            query,
+            status: responseStatus,
+            durationMs: Date.now() - startedAt,
+            attempt,
+            requestId,
+            request: { headers: requestHeaders, body },
+            response: { headers: responseHeaders, body: responseBody },
+            error: error instanceof Error ? error.message : String(error),
+          });
+          cleanupAttempt();
+          throw new FacilPayConnectionError('Request was aborted', error);
+        }
+
+        const connectionError = timedOut
+          ? new FacilPayConnectionError(`Request timed out after ${attemptTimeout}ms`, error)
+          : new FacilPayConnectionError('Network request failed', error);
+        lastError = connectionError;
+
+        if (attempt <= maxRetries && canRetryRequest) {
           const delayMs = getRetryDelayMs(attempt);
+          const remainingBeforeSleep = deadline !== undefined ? deadline - Date.now() : undefined;
+          if (remainingBeforeSleep !== undefined && delayMs > remainingBeforeSleep) {
+            cleanupAttempt();
+            throw lastError;
+          }
           cleanupAttempt();
           await sleep(delayMs, signal);
           continue;
         }
+
         this.logRequest('error', {
           method,
           path,
@@ -498,18 +579,17 @@ export class HttpClient {
           requestId,
           request: { headers: requestHeaders, body },
           response: { headers: responseHeaders, body: responseBody },
-          error: error instanceof Error ? error.message : String(error),
+          error: connectionError.message,
         });
         cleanupAttempt();
-        if (timedOut) {
-          throw new FacilPayConnectionError(`Request timed out after ${timeout}ms`, error);
-        }
-        if (error instanceof Error && error.name === 'AbortError') {
-          throw new FacilPayConnectionError('Request was aborted', error);
-        }
-        throw new FacilPayConnectionError('Network request failed', error);
+        throw connectionError;
       }
     }
+
+    // Should be unreachable, but keeps TS happy.
+    throw (lastError instanceof Error
+      ? lastError
+      : new FacilPayConnectionError('Request failed'));
   }
 
   private async parseBody(response: Response, responseType: ResponseType): Promise<unknown> {
