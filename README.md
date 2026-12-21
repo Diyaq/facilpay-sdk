@@ -85,7 +85,7 @@ The SDK wraps all of this in one typed client, so you don't have to write HTTP c
 - **Automatic idempotency keys** on payment creation, so a retried request never charges twice.
 - **Webhook signature verification** (HMAC-SHA256, constant-time comparison) plus typed event payloads.
 - **Typed errors** (`FacilPayAuthenticationError`, `FacilPayRateLimitError`, …) carrying the request ID.
-- **Soroban contract bindings** for the `payment`, `escrow` and `refund` contracts, for apps that talk to the chain directly.
+- **Soroban contract bindings** for the `payment`, `escrow`, `refund` and `admin` contracts, including per-merchant volume limits, for apps that talk to the chain directly.
 - **Runs anywhere**: Node.js 18+, Bun, Deno, edge runtimes and the browser (publishable-key features only). Uses native `fetch`.
 - **Tree-shakeable ESM + CJS builds** with bundled type declarations.
 

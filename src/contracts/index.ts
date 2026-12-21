@@ -24,4 +24,6 @@ export type {
   RefundContractOptions,
   RequestRefundParams,
 } from './refund';
+export { AdminContract } from './admin';
+export type { AdminConfig, AdminContractOptions } from './admin';
 export { Account, Address, Keypair, Networks, Transaction } from '@stellar/stellar-sdk';

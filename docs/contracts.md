@@ -2,6 +2,33 @@
 
 The FacilPay SDK provides bindings for interacting with FacilPay's Soroban smart contracts on the Stellar network. This module enables you to create payments, process installments, and manage payment lifecycles directly through Stellar contracts.
 
+## Admin contract
+
+`AdminContract` provides read access to admin configuration and unsigned transactions for admin-only operations. Configure the admin address so write calls can reject a mismatched signer before building a transaction:
+
+```ts
+import { AdminContract } from '@facilpay/sdk/contracts';
+
+const admin = new AdminContract({
+  contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
+  adminAddress: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890',
+  network: 'testnet',
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+});
+
+const config = await admin.getConfig();
+const feeUpdate = await admin.setFee(250);
+const volumeLimit = await admin.getMerchantVolumeLimit('GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567891');
+const limitUpdate = await admin.setMerchantVolumeLimit(
+  'GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567891',
+  100_0000000n,
+);
+const pause = await admin.pause();
+const unpause = await admin.unpause();
+```
+
+Write methods default to the configured admin address as the transaction source and return unsigned transactions for the admin wallet to sign. They also accept an explicit signer address for validation; a different address is rejected with a `FacilPayContractError` whose message is `Signer is not the admin`.
+
 ## Installation
 
 ### Installing the Peer Dependency

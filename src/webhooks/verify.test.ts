@@ -36,43 +36,43 @@ describe('webhook signature verification', () => {
     expect(event).toEqual(JSON.parse(PAYLOAD));
   });
 
-  it('rejects a tampered payload', () => {
+  it('rejects a tampered payload', async () => {
     const header = hmacHex(PAYLOAD, SECRET);
     const tampered = PAYLOAD.replace('succeeded', 'failed');
     expect(() => verifySignature(tampered, header, SECRET)).toThrow(
       FacilPaySignatureVerificationError,
     );
-    expect(constructEvent(tampered, header, SECRET)).rejects.toThrow(
+    await expect(constructEvent(tampered, header, SECRET)).rejects.toThrow(
       FacilPaySignatureVerificationError,
     );
   });
 
-  it('rejects a wrong secret', () => {
+  it('rejects a wrong secret', async () => {
     const header = hmacHex(PAYLOAD, SECRET);
     expect(() => verifySignature(PAYLOAD, header, 'whsec_wrong')).toThrow(
       FacilPaySignatureVerificationError,
     );
-    expect(constructEvent(PAYLOAD, header, 'whsec_wrong')).rejects.toThrow(
+    await expect(constructEvent(PAYLOAD, header, 'whsec_wrong')).rejects.toThrow(
       FacilPaySignatureVerificationError,
     );
   });
 
-  it('rejects a missing signature header', () => {
+  it('rejects a missing signature header', async () => {
     expect(() => verifySignature(PAYLOAD, '', SECRET)).toThrow(
       FacilPaySignatureVerificationError,
     );
-    expect(constructEvent(PAYLOAD, '', SECRET)).rejects.toThrow(
+    await expect(constructEvent(PAYLOAD, '', SECRET)).rejects.toThrow(
       FacilPaySignatureVerificationError,
     );
   });
 
-  it('rejects an expired timestamp', () => {
+  it('rejects an expired timestamp', async () => {
     const now = Math.floor(Date.now() / 1000);
     const header = `t=${now - 600},v1=${hmacHex(PAYLOAD, SECRET)}`;
     expect(() => verifySignature(PAYLOAD, header, SECRET, { tolerance: 300 })).toThrow(
       FacilPaySignatureVerificationError,
     );
-    expect(
+    await expect(
       constructEvent(PAYLOAD, header, SECRET, { tolerance: 300 }),
     ).rejects.toThrow(FacilPaySignatureVerificationError);
   });
@@ -83,12 +83,27 @@ describe('webhook signature verification', () => {
     expect(verifySignature(PAYLOAD, header, SECRET, { tolerance: 300 })).toBe(true);
   });
 
-  it('supports multiple secrets for rotation', () => {
-    const header = hmacHex(PAYLOAD, OLD_SECRET);
-    expect(verifySignature(PAYLOAD, header, [SECRET, OLD_SECRET])).toBe(true);
-    expect(
-      constructEvent(PAYLOAD, header, [SECRET, OLD_SECRET]),
-    ).resolves.toEqual(JSON.parse(PAYLOAD));
+  it.each([
+    ['old', OLD_SECRET],
+    ['new', SECRET],
+  ])(
+    'constructEvent accepts a webhook signed with the %s rotation secret',
+    async (_, signingSecret) => {
+      const header = hmacHex(PAYLOAD, signingSecret);
+
+      expect(verifySignature(PAYLOAD, header, [SECRET, OLD_SECRET])).toBe(true);
+      await expect(constructEvent(PAYLOAD, header, [SECRET, OLD_SECRET])).resolves.toEqual(
+        JSON.parse(PAYLOAD),
+      );
+    },
+  );
+
+  it('constructEvent rejects a signature that matches neither rotation secret', async () => {
+    const header = hmacHex(PAYLOAD, 'whsec_unconfigured_secret');
+
+    await expect(constructEvent(PAYLOAD, header, [SECRET, OLD_SECRET])).rejects.toThrow(
+      FacilPaySignatureVerificationError,
+    );
   });
 
   it('compares signatures in constant time (single-bit change fails)', () => {
