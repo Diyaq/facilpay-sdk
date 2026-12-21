@@ -18,6 +18,7 @@ import {
   submitSignedTransaction,
   validateFee,
   validateTimeoutSeconds,
+  type BuildTransactionOptions,
   type ContractBuildOptions,
   type FacilPayNetwork,
   type SubmitOptions,
@@ -180,6 +181,17 @@ export class RefundContract {
     return (retval ? scValToNative(retval) : undefined) as T;
   }
 
+  /**
+   * Simulates a built transaction and returns the assembled, ready-to-sign transaction.
+   */
+  async prepare(tx: Transaction): Promise<Transaction> {
+    const response = await this.server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(response)) {
+      throw this.toError(response.error);
+    }
+    return SorobanRpc.assembleTransaction(tx, response).build();
+  }
+
   private toError(raw: string): FacilPayContractError {
     const match = /Error\((?:Contract, )?(\d+)\)/.exec(raw);
     const code = match ? Number(match[1]) : undefined;
@@ -188,27 +200,30 @@ export class RefundContract {
 
   // --- Customer/merchant-facing (unsigned) methods ---
 
-  async request(params: RequestRefundParams, options?: ContractBuildOptions): Promise<Transaction> {
-    return this.buildUnsigned(params.customer, 'request', [
+  async request(params: RequestRefundParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.customer, 'request', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.customer).toScVal(),
       toI128(params.amount),
       nativeToScVal(params.reason, { type: 'u32' }),
     ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async approve(params: ApproveRefundParams, options?: ContractBuildOptions): Promise<Transaction> {
-    return this.buildUnsigned(params.merchant, 'approve', [
+  async approve(params: ApproveRefundParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.merchant, 'approve', [
       nativeToScVal(params.refundId, { type: 'u64' }),
       new Address(params.merchant).toScVal(),
     ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async reject(params: RejectRefundParams, options?: ContractBuildOptions): Promise<Transaction> {
-    return this.buildUnsigned(params.merchant, 'reject', [
+  async reject(params: RejectRefundParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.merchant, 'reject', [
       nativeToScVal(params.refundId, { type: 'u64' }),
       new Address(params.merchant).toScVal(),
     ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
   // --- Read-only methods ---

@@ -30,6 +30,11 @@ export interface ContractBuildOptions {
   timeoutSeconds?: number;
 }
 
+export interface BuildTransactionOptions extends ContractBuildOptions {
+  /** When false, skip simulation and return the unprepared transaction. Defaults to true. */
+  prepare?: boolean;
+}
+
 export interface PaymentContractOptions extends ContractBuildOptions {
   /** Deployed payment contract id (C...). */
   contractId: string;
@@ -430,6 +435,17 @@ export class PaymentContract {
     return (retval ? scValToNative(retval) : undefined) as T;
   }
 
+  /**
+   * Simulates a built transaction and returns the assembled, ready-to-sign transaction.
+   */
+  async prepare(tx: Transaction): Promise<Transaction> {
+    const response = await this.server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(response)) {
+      throw this.toError(response.error);
+    }
+    return SorobanRpc.assembleTransaction(tx, response).build();
+  }
+
   private toError(raw: string): FacilPayContractError {
     const match = /Error\((?:Contract, )?(\d+)\)/.exec(raw);
     const code = match ? Number(match[1]) : undefined;
@@ -438,29 +454,32 @@ export class PaymentContract {
 
   // --- Customer-facing (unsigned) methods ---
 
-  async createPayment(params: CreatePaymentParams, options?: ContractBuildOptions): Promise<Transaction> {
-    return this.buildUnsigned(params.customer, 'create_payment', [
+  async createPayment(params: CreatePaymentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.customer, 'create_payment', [
       new Address(params.customer).toScVal(),
       new Address(params.merchant).toScVal(),
       new Address(params.token).toScVal(),
       toI128(params.amount),
       nativeToScVal(params.expiresAt ?? 0n, { type: 'u64' }),
     ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async payInstallment(params: PayInstallmentParams, options?: ContractBuildOptions): Promise<Transaction> {
-    return this.buildUnsigned(params.payer, 'pay_installment', [
+  async payInstallment(params: PayInstallmentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.payer, 'pay_installment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.payer).toScVal(),
       toI128(params.amount),
     ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async cancelPayment(params: CancelPaymentParams, options?: ContractBuildOptions): Promise<Transaction> {
-    return this.buildUnsigned(params.caller, 'cancel_payment', [
+  async cancelPayment(params: CancelPaymentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.caller, 'cancel_payment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.caller).toScVal(),
     ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
   // --- Read-only methods ---
