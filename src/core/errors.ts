@@ -1,3 +1,5 @@
+import { redactForLog } from './redaction';
+
 const FACILPAY_ERROR_BRAND = Symbol.for('@facilpay/sdk/FacilPayError');
 const FACILPAY_API_ERROR_BRAND = Symbol.for('@facilpay/sdk/FacilPayAPIError');
 const FACILPAY_CONNECTION_ERROR_BRAND = Symbol.for('@facilpay/sdk/FacilPayConnectionError');
@@ -15,6 +17,14 @@ export class FacilPayError extends Error {
     this.code = options?.code;
     (this as any)[FACILPAY_ERROR_BRAND] = true;
     Object.setPrototypeOf(this, new.target.prototype);
+  }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      name: this.name,
+      message: this.message,
+      code: this.code,
+    };
   }
 }
 
@@ -114,6 +124,17 @@ export class FacilPayAPIError extends FacilPayError {
     this.body = options.body;
     this.details = options.details ?? [];
     (this as any)[FACILPAY_API_ERROR_BRAND] = true;
+  }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      ...super.toJSON(),
+      status: this.status,
+      requestId: this.requestId,
+      correlationId: this.correlationId,
+      details: this.details,
+      ...(this.body !== undefined ? { body: redactForLog(this.body) } : {}),
+    };
   }
 }
 
