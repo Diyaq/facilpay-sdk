@@ -1,3 +1,7 @@
+const FACILPAY_ERROR_BRAND = Symbol.for('@facilpay/sdk/FacilPayError');
+const FACILPAY_API_ERROR_BRAND = Symbol.for('@facilpay/sdk/FacilPayAPIError');
+const FACILPAY_CONNECTION_ERROR_BRAND = Symbol.for('@facilpay/sdk/FacilPayConnectionError');
+
 /**
  * Base error for all FacilPay SDK errors.
  */
@@ -9,6 +13,7 @@ export class FacilPayError extends Error {
     super(message);
     this.name = 'FacilPayError';
     this.code = options?.code;
+    (this as any)[FACILPAY_ERROR_BRAND] = true;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -41,6 +46,7 @@ export class FacilPayConnectionError extends FacilPayError {
     super(message);
     this.name = 'FacilPayConnectionError';
     this.cause = cause;
+    (this as any)[FACILPAY_CONNECTION_ERROR_BRAND] = true;
   }
 }
 
@@ -80,7 +86,25 @@ export class FacilPayAPIError extends FacilPayError {
     this.requestId = options.requestId;
     this.correlationId = options.correlationId;
     this.body = options.body;
+    (this as any)[FACILPAY_API_ERROR_BRAND] = true;
   }
 }
+
+function hasBrand(err: unknown, brand: symbol): boolean {
+  return typeof err === 'object' && err !== null && (err as Record<symbol, unknown>)[brand] === true;
+}
+
+export function isFacilPayError(err: unknown): err is FacilPayError {
+  return hasBrand(err, FACILPAY_ERROR_BRAND);
+}
+
+export function isFacilPayAPIError(err: unknown): err is FacilPayAPIError {
+  return hasBrand(err, FACILPAY_API_ERROR_BRAND);
+}
+
+export function isFacilPayConnectionError(err: unknown): err is FacilPayConnectionError {
+  return hasBrand(err, FACILPAY_CONNECTION_ERROR_BRAND);
+}
+
 
 

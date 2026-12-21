@@ -5,6 +5,9 @@ import {
   FacilPayError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
+  isFacilPayError,
+  isFacilPayAPIError,
+  isFacilPayConnectionError,
 } from './core/errors';
 import { VERSION } from './core/version';
 
@@ -15,6 +18,9 @@ export {
   FacilPayError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
+  isFacilPayError,
+  isFacilPayAPIError,
+  isFacilPayConnectionError,
   VERSION,
 };
 export type { FacilPayOptions, Environment } from './client';
