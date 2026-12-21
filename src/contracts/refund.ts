@@ -11,7 +11,18 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 
-import { FacilPayContractError, submitSignedTransaction, type FacilPayNetwork, type SubmitOptions, type SubmitResult } from './payment';
+import {
+  CONTRACT_BUILD_DEFAULTS,
+  FacilPayContractError,
+  resolveBuildOptions,
+  submitSignedTransaction,
+  validateFee,
+  validateTimeoutSeconds,
+  type ContractBuildOptions,
+  type FacilPayNetwork,
+  type SubmitOptions,
+  type SubmitResult,
+} from './payment';
 
 /**
  * FacilPay refund contract bindings.
@@ -32,7 +43,7 @@ export enum RefundReasonCode {
   Other = 4,
 }
 
-export interface RefundContractOptions {
+export interface RefundContractOptions extends ContractBuildOptions {
   /** Deployed refund contract id (C...). */
   contractId: string;
   /** Target network. */
@@ -110,6 +121,8 @@ export class RefundContract {
   readonly network: FacilPayNetwork;
   readonly rpcUrl: string;
   readonly networkPassphrase: string;
+  readonly fee: string;
+  readonly timeoutSeconds: number;
 
   private readonly server: SorobanRpc.Server;
   private readonly contract: Contract;
@@ -119,6 +132,10 @@ export class RefundContract {
     this.network = options.network;
     this.rpcUrl = options.rpcUrl;
     this.networkPassphrase = options.networkPassphrase ?? NETWORK_PASSPHRASES[options.network];
+    this.fee = validateFee(options.fee ?? CONTRACT_BUILD_DEFAULTS.fee);
+    this.timeoutSeconds = validateTimeoutSeconds(
+      options.timeoutSeconds ?? CONTRACT_BUILD_DEFAULTS.timeoutSeconds,
+    );
     this.server = new SorobanRpc.Server(this.rpcUrl);
     this.contract = new Contract(this.contractId);
   }
@@ -128,14 +145,19 @@ export class RefundContract {
     source: string,
     method: string,
     args: xdr.ScVal[],
+    options?: ContractBuildOptions,
   ): Promise<Transaction> {
+    const { fee, timeoutSeconds } = resolveBuildOptions(
+      { fee: this.fee, timeoutSeconds: this.timeoutSeconds },
+      options,
+    );
     const account = await this.server.getAccount(source);
     return new TransactionBuilder(account, {
-      fee: '100',
+      fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(timeoutSeconds)
       .build();
   }
 
@@ -143,11 +165,11 @@ export class RefundContract {
   private async simulate<T>(source: string, method: string, args: xdr.ScVal[]): Promise<T> {
     const account = new Account(source, '0');
     const tx = new TransactionBuilder(account, {
-      fee: '100',
+      fee: this.fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(this.timeoutSeconds)
       .build();
 
     const response = await this.server.simulateTransaction(tx);
@@ -166,27 +188,27 @@ export class RefundContract {
 
   // --- Customer/merchant-facing (unsigned) methods ---
 
-  async request(params: RequestRefundParams): Promise<Transaction> {
+  async request(params: RequestRefundParams, options?: ContractBuildOptions): Promise<Transaction> {
     return this.buildUnsigned(params.customer, 'request', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.customer).toScVal(),
       toI128(params.amount),
       nativeToScVal(params.reason, { type: 'u32' }),
-    ]);
+    ], options);
   }
 
-  async approve(params: ApproveRefundParams): Promise<Transaction> {
+  async approve(params: ApproveRefundParams, options?: ContractBuildOptions): Promise<Transaction> {
     return this.buildUnsigned(params.merchant, 'approve', [
       nativeToScVal(params.refundId, { type: 'u64' }),
       new Address(params.merchant).toScVal(),
-    ]);
+    ], options);
   }
 
-  async reject(params: RejectRefundParams): Promise<Transaction> {
+  async reject(params: RejectRefundParams, options?: ContractBuildOptions): Promise<Transaction> {
     return this.buildUnsigned(params.merchant, 'reject', [
       nativeToScVal(params.refundId, { type: 'u64' }),
       new Address(params.merchant).toScVal(),
-    ]);
+    ], options);
   }
 
   // --- Read-only methods ---

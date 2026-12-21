@@ -1,6 +1,7 @@
 export { PaymentContract, FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
 export type {
   CancelPaymentParams,
+  ContractBuildOptions,
   CreatePaymentParams,
   FacilPayNetwork,
   Payment,

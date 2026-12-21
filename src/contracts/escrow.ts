@@ -9,10 +9,18 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import type { SorobanRpc } from '@stellar/stellar-sdk';
-import { FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
+import {
+  CONTRACT_BUILD_DEFAULTS,
+  FacilPayContractError,
+  FACILPAY_CONTRACT_ERRORS,
+  resolveBuildOptions,
+  validateFee,
+  validateTimeoutSeconds,
+  type ContractBuildOptions,
+} from './payment';
 import type { FacilPayNetwork, SubmitResult } from './payment';
 
-export interface EscrowContractOptions {
+export interface EscrowContractOptions extends ContractBuildOptions {
   contractId: string;
   network?: FacilPayNetwork;
   rpcUrl?: string;
@@ -64,21 +72,36 @@ export class EscrowContract {
   private readonly contractId: string;
   private readonly network: FacilPayNetwork;
   private readonly server: SorobanRpc.Server;
+  private readonly fee: string;
+  private readonly timeoutSeconds: number;
 
   constructor(options: EscrowContractOptions) {
     this.contractId = options.contractId;
     this.network = options.network ?? 'testnet';
     this.server = options.server ?? new SorobanRpc.Server(options.rpcUrl ?? 'https://soroban-testnet.stellar.org');
+    this.fee = validateFee(options.fee ?? CONTRACT_BUILD_DEFAULTS.fee);
+    this.timeoutSeconds = validateTimeoutSeconds(
+      options.timeoutSeconds ?? CONTRACT_BUILD_DEFAULTS.timeoutSeconds,
+    );
   }
 
   private get networkPassphrase(): string {
     return this.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
   }
 
-  private async build(method: string, args: xdr.ScVal[], signer: string): Promise<Transaction> {
+  private async build(
+    method: string,
+    args: xdr.ScVal[],
+    signer: string,
+    options?: ContractBuildOptions,
+  ): Promise<Transaction> {
+    const { fee, timeoutSeconds } = resolveBuildOptions(
+      { fee: this.fee, timeoutSeconds: this.timeoutSeconds },
+      options,
+    );
     const account = await this.server.getAccount(signer);
     return new TransactionBuilder(new Account(signer, account.sequenceNumber()), {
-      fee: '100',
+      fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(
@@ -88,7 +111,7 @@ export class EscrowContract {
           args,
         }),
       )
-      .setTimeout(30)
+      .setTimeout(timeoutSeconds)
       .build();
   }
 
@@ -113,7 +136,7 @@ export class EscrowContract {
     return { hash: response.hash, status: response.status };
   }
 
-  async create(params: CreateEscrowParams, signer: Keypair): Promise<SubmitResult> {
+  async create(params: CreateEscrowParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
     const args = [
       new Address(params.depositor).toScVal(),
       new Address(params.beneficiary).toScVal(),
@@ -122,27 +145,32 @@ export class EscrowContract {
       new Address(params.token).toScVal(),
       nativeToScVal(params.deadline ?? 0, { type: 'u64' }),
     ];
-    const tx = await this.build('create', args, params.depositor);
+    const tx = await this.build('create', args, params.depositor, options);
     const prepared = await this.simulate(tx);
     const assembled = SorobanRpc.assembleTransaction(tx, prepared).build();
     return this.submit(await this.sign(assembled, signer));
   }
 
-  async release(params: EscrowActionParams, signer: Keypair): Promise<SubmitResult> {
-    return this.invokeAction('release', params, signer);
+  async release(params: EscrowActionParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
+    return this.invokeAction('release', params, signer, options);
   }
 
-  async refund(params: EscrowActionParams, signer: Keypair): Promise<SubmitResult> {
-    return this.invokeAction('refund', params, signer);
+  async refund(params: EscrowActionParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
+    return this.invokeAction('refund', params, signer, options);
   }
 
-  async dispute(params: EscrowActionParams, signer: Keypair): Promise<SubmitResult> {
-    return this.invokeAction('dispute', params, signer);
+  async dispute(params: EscrowActionParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
+    return this.invokeAction('dispute', params, signer, options);
   }
 
-  private async invokeAction(method: string, params: EscrowActionParams, signer: Keypair): Promise<SubmitResult> {
+  private async invokeAction(
+    method: string,
+    params: EscrowActionParams,
+    signer: Keypair,
+    options?: ContractBuildOptions,
+  ): Promise<SubmitResult> {
     const args = [nativeToScVal(params.escrowId, { type: 'string' }), new Address(params.signer).toScVal()];
-    const tx = await this.build(method, args, params.signer);
+    const tx = await this.build(method, args, params.signer, options);
     const prepared = await this.simulate(tx);
     const assembled = SorobanRpc.assembleTransaction(tx, prepared).build();
     return this.submit(await this.sign(assembled, signer));

@@ -23,7 +23,14 @@ import {
 
 export type FacilPayNetwork = 'mainnet' | 'testnet' | 'futurenet' | 'local';
 
-export interface PaymentContractOptions {
+export interface ContractBuildOptions {
+  /** Transaction fee in stroops. Defaults to '100'. */
+  fee?: string;
+  /** Transaction timeout in seconds. Defaults to 30. */
+  timeoutSeconds?: number;
+}
+
+export interface PaymentContractOptions extends ContractBuildOptions {
   /** Deployed payment contract id (C...). */
   contractId: string;
   /** Target network. */
@@ -204,6 +211,41 @@ function assertPositive(name: string, value: number): void {
   }
 }
 
+const DEFAULT_FEE = '100';
+const DEFAULT_TIMEOUT_SECONDS = 30;
+
+export function validateFee(fee: string): string {
+  if (typeof fee !== 'string' || !/^[1-9]\d*$/.test(fee)) {
+    throw new FacilPayContractError('fee must be a positive integer string (stroops)');
+  }
+  return fee;
+}
+
+export function validateTimeoutSeconds(timeoutSeconds: number): number {
+  if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0) {
+    throw new FacilPayContractError('timeoutSeconds must be a positive integer');
+  }
+  return timeoutSeconds;
+}
+
+export function resolveBuildOptions(
+  defaults: { fee: string; timeoutSeconds: number },
+  overrides?: ContractBuildOptions,
+): { fee: string; timeoutSeconds: number } {
+  const fee = overrides?.fee ?? defaults.fee;
+  const timeoutSeconds = overrides?.timeoutSeconds ?? defaults.timeoutSeconds;
+  return {
+    fee: validateFee(fee),
+    timeoutSeconds: validateTimeoutSeconds(timeoutSeconds),
+  };
+}
+
+export const CONTRACT_BUILD_DEFAULTS = {
+  fee: DEFAULT_FEE,
+  timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
+} as const;
+
+
 /**
  * Submits a signed transaction and polls until it succeeds, fails, times out,
  * or is aborted. Shared by PaymentContract and RefundContract.
@@ -331,6 +373,8 @@ export class PaymentContract {
   readonly network: FacilPayNetwork;
   readonly rpcUrl: string;
   readonly networkPassphrase: string;
+  readonly fee: string;
+  readonly timeoutSeconds: number;
 
   private readonly server: SorobanRpc.Server;
   private readonly contract: Contract;
@@ -340,6 +384,8 @@ export class PaymentContract {
     this.network = options.network;
     this.rpcUrl = options.rpcUrl;
     this.networkPassphrase = options.networkPassphrase ?? NETWORK_PASSPHRASES[options.network];
+    this.fee = validateFee(options.fee ?? DEFAULT_FEE);
+    this.timeoutSeconds = validateTimeoutSeconds(options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
     this.server = new SorobanRpc.Server(this.rpcUrl);
     this.contract = new Contract(this.contractId);
   }
@@ -349,14 +395,19 @@ export class PaymentContract {
     source: string,
     method: string,
     args: xdr.ScVal[],
+    options?: ContractBuildOptions,
   ): Promise<Transaction> {
+    const { fee, timeoutSeconds } = resolveBuildOptions(
+      { fee: this.fee, timeoutSeconds: this.timeoutSeconds },
+      options,
+    );
     const account = await this.server.getAccount(source);
     return new TransactionBuilder(account, {
-      fee: '100',
+      fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(timeoutSeconds)
       .build();
   }
 
@@ -364,11 +415,11 @@ export class PaymentContract {
   private async simulate<T>(source: string, method: string, args: xdr.ScVal[]): Promise<T> {
     const account = new Account(source, '0');
     const tx = new TransactionBuilder(account, {
-      fee: '100',
+      fee: this.fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(this.timeoutSeconds)
       .build();
 
     const response = await this.server.simulateTransaction(tx);
@@ -387,29 +438,29 @@ export class PaymentContract {
 
   // --- Customer-facing (unsigned) methods ---
 
-  async createPayment(params: CreatePaymentParams): Promise<Transaction> {
+  async createPayment(params: CreatePaymentParams, options?: ContractBuildOptions): Promise<Transaction> {
     return this.buildUnsigned(params.customer, 'create_payment', [
       new Address(params.customer).toScVal(),
       new Address(params.merchant).toScVal(),
       new Address(params.token).toScVal(),
       toI128(params.amount),
       nativeToScVal(params.expiresAt ?? 0n, { type: 'u64' }),
-    ]);
+    ], options);
   }
 
-  async payInstallment(params: PayInstallmentParams): Promise<Transaction> {
+  async payInstallment(params: PayInstallmentParams, options?: ContractBuildOptions): Promise<Transaction> {
     return this.buildUnsigned(params.payer, 'pay_installment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.payer).toScVal(),
       toI128(params.amount),
-    ]);
+    ], options);
   }
 
-  async cancelPayment(params: CancelPaymentParams): Promise<Transaction> {
+  async cancelPayment(params: CancelPaymentParams, options?: ContractBuildOptions): Promise<Transaction> {
     return this.buildUnsigned(params.caller, 'cancel_payment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.caller).toScVal(),
-    ]);
+    ], options);
   }
 
   // --- Read-only methods ---
