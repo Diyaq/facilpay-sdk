@@ -217,34 +217,64 @@ export class Stellar {
   /**
    * List Stellar transactions.
    *
+   * Returns a promise for the first page's transactions that is also an
+   * `AsyncIterable`, so you can iterate every transaction across all pages
+   * with `for await`.
+   *
    * `GET /v1/stellar/transactions`
    *
    * @param params - Optional status, asset, date range and paging filters.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
-   * @returns The matching transactions.
+   * @returns The first page of matching transactions; iterate with `for await` for all pages.
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    *
    * @example
    * ```ts
-   * const transactions = await facilpay.stellar.transactions({ status: 'pending' });
+   * for await (const tx of facilpay.stellar.transactions({ status: 'pending' })) {
+   *   console.log(tx.id);
+   * }
    * ```
    */
   transactions(
     params?: ListStellarTransactionsParams,
     options?: StellarRequestOptions,
-  ): Promise<StellarTransaction[]> {
-    const normalized = params
-      ? {
-          ...params,
-          from: normalizeDateFilter('from', params.from),
-          to: normalizeDateFilter('to', params.to),
+  ): Promise<StellarTransaction[]> & AsyncIterable<StellarTransaction> {
+    const limit = params?.limit ?? 20;
+    const startPage = params?.page ?? 1;
+    const normalized = {
+      ...(params ?? {}),
+      from: normalizeDateFilter('from', params?.from),
+      to: normalizeDateFilter('to', params?.to),
+    };
+
+    const fetchPage = (page: number): Promise<StellarTransaction[]> =>
+      this.http.get<StellarTransaction[]>('/v1/stellar/transactions', {
+        ...withTestMode(options),
+        params: { ...normalized, page, limit },
+      });
+
+    const firstPage = fetchPage(startPage);
+
+    const iterable: AsyncIterable<StellarTransaction> = {
+      async *[Symbol.asyncIterator]() {
+        let page = startPage;
+        // Always yield the first fetched page; then continue until a short page.
+        let items = await firstPage;
+        while (true) {
+          for (const item of items) {
+            yield item;
+          }
+          if (items.length < limit) {
+            return;
+          }
+          page += 1;
+          items = await fetchPage(page);
         }
-      : undefined;
-    return this.http.get<StellarTransaction[]>('/v1/stellar/transactions', {
-      ...withTestMode(options),
-      params: normalized,
-    });
+      },
+    };
+
+    return Object.assign(firstPage, iterable);
   }
 
   /**
