@@ -1,5 +1,6 @@
 import { FacilPayValidationError } from '../errors';
 import type { HttpClient, RequestOptions } from '../http';
+import type { PagePromise } from '../core/pagination';
 import type { Payment, Refund } from '../types';
 
 /**
@@ -201,26 +202,33 @@ export class Payments {
   /**
    * List payments with optional filters.
    *
+   * Returns a page that is also an `AsyncIterable`: `await` it for the first
+   * page, or use `for await` to iterate every payment across all pages.
+   *
    * `GET /v1/payments`
    *
    * @param params - Optional status, date range, paging and sorting filters.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
-   * @returns A page of payments.
+   * @returns A page of payments that can be iterated across all pages.
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    *
    * @example
    * ```ts
    * const page = await facilpay.payments.list({ status: 'succeeded', limit: 20 });
+   * for await (const payment of facilpay.payments.list({ status: 'succeeded' })) {
+   *   console.log(payment.id);
+   * }
    * ```
    */
   list(
     params?: ListPaymentsParams,
     options?: PaymentsRequestOptions,
-  ): Promise<Paginated<Payment>> {
-    return this.http.get<Paginated<Payment>>(
+  ): PagePromise<Payment> {
+    return this.http.getPage<Payment>(
       '/v1/payments',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      params,
+      options ? withTestMode(options) : undefined,
     );
   }
 
