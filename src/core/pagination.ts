@@ -102,6 +102,17 @@ function createPagePromise<T>(fetchPage: PageFetcher<T>, page: number): PageProm
     return items;
   };
 
+  promise.pages = async function* (): AsyncGenerator<Page<T>, void, void> {
+    let current: Page<T> = await firstPage;
+    yield current;
+    while (current.hasMore) {
+      const next = current.nextPage();
+      if (!next) return;
+      current = await next;
+      yield current;
+    }
+  };
+
   return promise;
 }
 
@@ -114,6 +125,10 @@ export interface PagePromise<T> extends Promise<Page<T>>, AsyncIterable<T> {
    * Collects items across all pages, stopping at the required `limit` cap.
    */
   toArray(options: ToArrayOptions): Promise<T[]>;
+  /**
+   * Iterates over each page (instead of each item). Pages are fetched lazily.
+   */
+  pages(): AsyncIterable<Page<T>>;
 }
 
 /**
