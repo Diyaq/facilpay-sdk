@@ -8,8 +8,8 @@ export type {
   PayInstallmentParams,
   SubmitResult,
 } from './payment';
-export { subscribeToContractEvents } from './events';
-export type { ContractEvent, ContractEventOptions, ContractEventsOptions } from './events';
+export { subscribeToContractEvents, parseContractEvent } from './events';
+export type { ContractEvent, ContractEventOptions, ContractEventsOptions, PaymentContractEvent } from './events';
 export { EscrowContract } from './escrow';
 export type {
   CreateEscrowParams,

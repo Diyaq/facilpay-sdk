@@ -18,6 +18,122 @@ export interface ContractEventOptions {
 /** Back-compat alias. */
 export type ContractEventsOptions = ContractEventOptions;
 
+/** Known payment contract events (discriminated by `kind`). */
+export type PaymentContractEvent =
+  | {
+      kind: 'payment_created';
+      event: ContractEvent;
+      paymentId: bigint;
+      customer: string;
+      merchant: string;
+      token: string;
+      amount: bigint;
+    }
+  | {
+      kind: 'installment_paid';
+      event: ContractEvent;
+      paymentId: bigint;
+      payer: string;
+      amount: bigint;
+    }
+  | {
+      kind: 'payment_cancelled';
+      event: ContractEvent;
+      paymentId: bigint;
+      caller: string;
+    }
+  | {
+      kind: 'payment_completed';
+      event: ContractEvent;
+      paymentId: bigint;
+    }
+  | {
+      kind: 'unknown';
+      event: ContractEvent;
+      topic: string;
+    };
+
+function toBigInt(value: unknown): bigint {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return BigInt(Math.trunc(value));
+  if (typeof value === 'string' && value !== '') return BigInt(value);
+  // Last resort: keep it stable (never throw).
+  return 0n;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function topicString(topics: unknown[]): string {
+  return topics.map((t) => String(t)).join(':');
+}
+
+/**
+ * Parse a decoded contract event into a typed payment-contract event.
+ *
+ * Unrecognised topics return a `{ kind: 'unknown' }` variant so contract
+ * upgrades do not break consumers. This function never throws.
+ */
+export function parseContractEvent(event: ContractEvent): PaymentContractEvent {
+  try {
+    const topics = event.topics ?? [];
+    const t0 = String(topics[0] ?? '').toLowerCase();
+    const t1 = String(topics[1] ?? '').toLowerCase();
+    const v = asRecord(event.value);
+
+    // Topics are commonly ["payment", "<action>", ...] or ["<action>", ...].
+    const action = t0 === 'payment' || t0 === 'pmt' ? t1 : t0;
+
+    if (action === 'created' || action === 'payment_created' || action === 'create_payment') {
+      return {
+        kind: 'payment_created',
+        event,
+        paymentId: toBigInt(v?.id ?? v?.payment_id ?? topics[2] ?? 0n),
+        customer: String(v?.customer ?? topics[3] ?? ''),
+        merchant: String(v?.merchant ?? ''),
+        token: String(v?.token ?? ''),
+        amount: toBigInt(v?.amount ?? 0n),
+      };
+    }
+
+    if (action === 'installment_paid' || action === 'installment' || action === 'pay_installment') {
+      return {
+        kind: 'installment_paid',
+        event,
+        paymentId: toBigInt(v?.payment_id ?? v?.id ?? topics[2] ?? 0n),
+        payer: String(v?.payer ?? v?.customer ?? ''),
+        amount: toBigInt(v?.amount ?? 0n),
+      };
+    }
+
+    if (action === 'cancelled' || action === 'canceled' || action === 'payment_cancelled' || action === 'cancel_payment') {
+      return {
+        kind: 'payment_cancelled',
+        event,
+        paymentId: toBigInt(v?.payment_id ?? v?.id ?? topics[2] ?? 0n),
+        caller: String(v?.caller ?? v?.customer ?? ''),
+      };
+    }
+
+    if (action === 'completed' || action === 'payment_completed') {
+      return {
+        kind: 'payment_completed',
+        event,
+        paymentId: toBigInt(v?.payment_id ?? v?.id ?? topics[2] ?? 0n),
+      };
+    }
+
+    return { kind: 'unknown', event, topic: topicString(topics) };
+  } catch {
+    return { kind: 'unknown', event, topic: topicString(event.topics ?? []) };
+  }
+}
+
+
 /** A decoded, typed contract event. */
 export interface ContractEvent<T = unknown> {
   /** Event id, usable as a pagination cursor. */
