@@ -83,6 +83,13 @@ const OTEL_STATUS_ERROR = 2;
 export interface HttpClientOptions {
   baseUrl?: string;
   apiKey?: string;
+  /**
+   * Function that returns an API key per request. When set, the key is
+   * resolved for each request and concurrent lookups share one pending call.
+   */
+  apiKeyProvider?: () => string | Promise<string>;
+  /** Internal hook invoked when a provider key is resolved. */
+  onApiKeyResolved?: (key: string) => void;
   version?: string;
   timeout?: number;
   fetch?: typeof fetch;
@@ -316,12 +323,15 @@ export class HttpClient {
   readonly totalTimeout?: number;
   readonly maxConcurrency?: number;
   private readonly apiKey?: string;
+  private readonly apiKeyProvider?: () => string | Promise<string>;
+  private readonly onApiKeyResolved?: (key: string) => void;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
   private readonly logger?: Logger;
   private readonly tracer?: FacilPayTracer;
   private inFlight = 0;
   private readonly waitQueue: ConcurrencyWaiter[] = [];
+  private pendingApiKeyLookup?: Promise<string>;
 
   constructor(options: HttpClientOptions = {}) {
     this.baseUrl = stripTrailingSlashes(options.baseUrl ?? DEFAULT_BASE_URL);
@@ -331,6 +341,8 @@ export class HttpClient {
     this.totalTimeout = options.totalTimeout;
     this.maxConcurrency = options.maxConcurrency;
     this.apiKey = options.apiKey;
+    this.apiKeyProvider = options.apiKeyProvider;
+    this.onApiKeyResolved = options.onApiKeyResolved;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
     this.logger = options.logger ?? getEnvironmentLogger();
@@ -342,6 +354,7 @@ export class HttpClient {
     idempotencyKey?: string,
     correlationId?: string,
     rawBody = false,
+    apiKey?: string,
   ): Record<string, string> {
     const headers: Record<string, string> = {
       // Raw (FormData/Blob) bodies let `fetch` set the Content-Type so the
@@ -353,7 +366,8 @@ export class HttpClient {
       ...this.defaultHeaders,
       ...extra,
     };
-    if (this.apiKey) headers.Authorization = `ApiKey ${this.apiKey}`;
+    const resolvedKey = apiKey ?? this.apiKey;
+    if (resolvedKey) headers.Authorization = `ApiKey ${resolvedKey}`;
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
     if (correlationId) {
       for (const key of Object.keys(headers)) {
@@ -416,6 +430,29 @@ export class HttpClient {
     }
 
     this.inFlight = Math.max(0, this.inFlight - 1);
+  }
+
+  private async resolveApiKey(): Promise<string | undefined> {
+    if (this.apiKeyProvider) {
+      if (!this.pendingApiKeyLookup) {
+        this.pendingApiKeyLookup = Promise.resolve()
+          .then(() => this.apiKeyProvider!())
+          .then((key) => {
+            if (typeof key !== 'string' || (!key.startsWith('fp_test_') && !key.startsWith('fp_live_'))) {
+              throw new FacilPayError(
+                'Invalid API key. Expected a key starting with "fp_test_" or "fp_live_".',
+              );
+            }
+            this.onApiKeyResolved?.(key);
+            return key;
+          })
+          .finally(() => {
+            this.pendingApiKeyLookup = undefined;
+          });
+      }
+      return this.pendingApiKeyLookup;
+    }
+    return this.apiKey;
   }
 
   private isRetryableRequest(
@@ -513,11 +550,13 @@ export class HttpClient {
     }
 
     const url = buildUrl(this.baseUrl, path, query);
+    const resolvedApiKey = await this.resolveApiKey();
     const requestHeaders = this.buildHeaders(
       headers,
       idempotencyKey,
       correlationId,
       isRawBody(body),
+      resolvedApiKey,
     );
     const canRetryRequest = this.isRetryableRequest(method, requestHeaders, idempotencyKey);
     const startedAt = Date.now();

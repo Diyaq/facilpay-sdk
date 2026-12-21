@@ -13,8 +13,15 @@ import { WebhooksResource } from './resources/webhooks';
 
 export type FacilPayEnvironment = 'test' | 'live';
 
-export interface FacilPayOptions extends HttpClientOptions {
-  apiKey?: string;
+export type ApiKeyProvider = () => string | Promise<string>;
+
+export interface FacilPayOptions extends Omit<HttpClientOptions, 'apiKey' | 'apiKeyProvider'> {
+  /**
+   * API key string, or a provider function returning a key. When a function
+   * is used, the key is resolved per request and concurrent requests share one
+   * pending lookup. The resolved key must start with `fp_test_` or `fp_live_`.
+   */
+  apiKey?: string | ApiKeyProvider;
   /**
    * Base URL for hosted payment-link checkout pages, used by
    * `paymentLinks.checkoutUrl()`. Defaults to `''` (relative links).
@@ -31,16 +38,23 @@ export interface FacilPayOverrideOptions {
   timeout?: number;
   maxRetries?: number;
   totalTimeout?: number;
-  apiKey?: string;
+  apiKey?: string | ApiKeyProvider;
   headers?: Record<string, string>;
 }
 
 const TEST_KEY_PREFIX = 'fp_test_';
 const LIVE_KEY_PREFIX = 'fp_live_';
 
-function resolveApiKey(options: FacilPayOptions): string {
+function isApiKeyProvider(value: unknown): value is ApiKeyProvider {
+  return typeof value === 'function';
+}
+
+function resolveStaticApiKey(options: FacilPayOptions): string | ApiKeyProvider {
   const provided = options.apiKey;
-  if (provided !== undefined && provided !== null && provided !== '') {
+  if (typeof provided === 'string' && provided !== '') {
+    return provided;
+  }
+  if (isApiKeyProvider(provided)) {
     return provided;
   }
   if (typeof process !== 'undefined' && process.env) {
@@ -54,7 +68,7 @@ function resolveApiKey(options: FacilPayOptions): string {
   );
 }
 
-function detectEnvironment(apiKey: string): FacilPayEnvironment {
+export function detectEnvironment(apiKey: string): FacilPayEnvironment {
   if (apiKey.startsWith(TEST_KEY_PREFIX)) {
     return 'test';
   }
@@ -143,39 +157,51 @@ export class FacilPay {
   readonly webhooks: WebhooksResource;
   readonly apiKeys: ApiKeysResource;
   readonly stellar: Stellar;
-  readonly environment: FacilPayEnvironment;
-  readonly isTestMode: boolean;
+  environment: FacilPayEnvironment;
+  isTestMode: boolean;
 
-  #apiKey: string;
+  #apiKey: string | ApiKeyProvider;
   #liveWarningLogged = false;
   #options: FacilPayOptions;
 
   constructor(options: FacilPayOptions = {}) {
     validateOptions(options);
-    const apiKey = resolveApiKey(options);
-    const environment = detectEnvironment(apiKey);
+    const resolved = resolveStaticApiKey(options);
+    const isProvider = isApiKeyProvider(resolved);
 
-    this.#apiKey = apiKey;
+    this.#apiKey = resolved;
     this.#options = { ...options };
+
+    // For function providers, environment is deferred until the first resolved
+    // key; default to 'test' until then (documented).
+    const environment: FacilPayEnvironment = isProvider ? 'test' : detectEnvironment(resolved);
     this.environment = environment;
     this.isTestMode = environment === 'test';
 
-    if (environment === 'live' && typeof window !== 'undefined') {
+    if (!isProvider && environment === 'live' && typeof window !== 'undefined') {
       this.#warnLiveKeyInBrowser();
     }
 
     // The raw apiKey must not reach HttpClient: it would set its own
     // Authorization header and overwrite the `ApiKey` scheme below.
     // Auth is set here, in exactly one place.
-    const httpOptions: HttpClientOptions = { ...options };
-    delete httpOptions.apiKey;
+    const httpOptions: HttpClientOptions = { ...(options as unknown as HttpClientOptions) };
+    delete (httpOptions as any).apiKey;
+
+    const onResolvedKey = (key: string): void => {
+      const env = detectEnvironment(key);
+      this.environment = env;
+      this.isTestMode = env === 'test';
+      if (env === 'live' && typeof window !== 'undefined') {
+        this.#warnLiveKeyInBrowser();
+      }
+    };
 
     this.http = new HttpClient({
       ...httpOptions,
-      headers: {
-        ...httpOptions.headers,
-        Authorization: `ApiKey ${apiKey}`,
-      },
+      ...(isProvider
+        ? { apiKeyProvider: resolved as ApiKeyProvider, onApiKeyResolved: onResolvedKey }
+        : { headers: { ...httpOptions.headers, Authorization: `ApiKey ${resolved as string}` } }),
     });
 
     this.payments = new Payments(this.http);

@@ -21,7 +21,7 @@ const facilpay = new FacilPay({
 
 | Option            | Type                     | Default                                  | Example                                     |
 | ----------------- | ------------------------ | ---------------------------------------- | ------------------------------------------- |
-| `apiKey`          | `string`                 | `process.env.FACILPAY_API_KEY`           | `'fp_test_abc123'`                          |
+| `apiKey`          | `string \| (() => string \| Promise<string>)` | `process.env.FACILPAY_API_KEY` | `'fp_test_abc123'` |
 | `baseUrl`         | `string`                 | `'https://api.facilpay.io'`              | `'http://localhost:3000'`                   |
 | `version`         | `string`                 | SDK version (e.g. `'0.1.0'`)             | `'0.1.0'`                                   |
 | `timeout`         | `number` (ms)            | `30000`                                  | `10_000`                                    |
@@ -44,6 +44,14 @@ The key is sent as `Authorization: ApiKey <key>` and is never exposed through
 If `apiKey` is omitted or an empty string, the SDK reads
 `process.env.FACILPAY_API_KEY`. If neither is set, the constructor throws a
 `FacilPayError`.
+
+`apiKey` may also be a function returning `string | Promise<string>` (for
+example, to load from a secret manager or rotate keys). When a provider is
+used, the key is resolved per request and concurrent requests share one
+pending lookup. Every resolved key is validated for the `fp_test_`/`fp_live_`
+prefix. Because the key is unknown at construction time, `environment` and
+`isTestMode` start as `'test'`/`true` and are updated after the first
+successful resolution.
 
 ### `baseUrl`
 
