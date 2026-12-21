@@ -11,7 +11,7 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 
-import { FacilPayContractError, type FacilPayNetwork, type SubmitResult } from './payment';
+import { FacilPayContractError, submitSignedTransaction, type FacilPayNetwork, type SubmitOptions, type SubmitResult } from './payment';
 
 /**
  * FacilPay refund contract bindings.
@@ -201,32 +201,10 @@ export class RefundContract {
   // --- Submission ---
 
   /**
-   * Submits a signed transaction and polls until it succeeds or fails.
-   * Returns the decoded result and the transaction hash.
+   * Submits a signed transaction and polls until it succeeds, fails, times out,
+   * or is aborted.
    */
-  async submit(signedXdr: string): Promise<SubmitResult> {
-    const tx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
-    const sent = await this.server.sendTransaction(tx);
-
-    if (sent.status === 'ERROR') {
-      throw this.toError(JSON.stringify(sent.errorResult));
-    }
-
-    let response = await this.server.getTransaction(sent.hash);
-    while (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      response = await this.server.getTransaction(sent.hash);
-    }
-
-    if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-      throw this.toError(JSON.stringify(response.resultXdr));
-    }
-
-    const retval = (response as SorobanRpc.Api.GetSuccessfulTransactionResponse).returnValue;
-    return {
-      hash: sent.hash,
-      status: 'SUCCESS',
-      result: retval ? scValToNative(retval) : undefined,
-    };
+  async submit(signedXdr: string, options?: SubmitOptions): Promise<SubmitResult> {
+    return submitSignedTransaction(this.server, signedXdr, this.networkPassphrase, options);
   }
 }

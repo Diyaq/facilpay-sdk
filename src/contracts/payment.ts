@@ -70,6 +70,15 @@ export interface SubmitResult {
   result?: unknown;
 }
 
+export interface SubmitOptions {
+  /** Maximum time to wait for the transaction to leave NOT_FOUND. Defaults to 60000ms. */
+  timeoutMs?: number;
+  /** Delay between getTransaction polls. Defaults to 1000ms. */
+  pollIntervalMs?: number;
+  /** Abort signal to stop polling immediately. */
+  signal?: AbortSignal;
+}
+
 /** Options for subscribing to contract events. */
 export interface ContractEventsOptions {
   /** Ledger to start streaming from (inclusive). */
@@ -182,6 +191,77 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
+
+function toContractError(raw: string): FacilPayContractError {
+  const match = /Error\((?:Contract, )?(\d+)\)/.exec(raw);
+  const code = match ? Number(match[1]) : undefined;
+  return new FacilPayContractError(raw, code);
+}
+
+function assertPositive(name: string, value: number): void {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new FacilPayContractError(`${name} must be a positive number`);
+  }
+}
+
+/**
+ * Submits a signed transaction and polls until it succeeds, fails, times out,
+ * or is aborted. Shared by PaymentContract and RefundContract.
+ */
+export async function submitSignedTransaction(
+  server: SorobanRpc.Server,
+  signedXdr: string,
+  networkPassphrase: string,
+  options: SubmitOptions = {},
+): Promise<SubmitResult> {
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+  const { signal } = options;
+
+  assertPositive('timeoutMs', timeoutMs);
+  assertPositive('pollIntervalMs', pollIntervalMs);
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const tx = TransactionBuilder.fromXDR(signedXdr, networkPassphrase) as Transaction;
+  const sent = await server.sendTransaction(tx);
+
+  if (sent.status === 'ERROR') {
+    throw toContractError(JSON.stringify((sent as { errorResult?: unknown }).errorResult ?? sent.status));
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  let response = await server.getTransaction(sent.hash);
+  while (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new FacilPayContractError(
+        `Transaction ${sent.hash} was not confirmed within ${timeoutMs}ms`,
+      );
+    }
+    await sleep(Math.min(pollIntervalMs, remaining), signal);
+    response = await server.getTransaction(sent.hash);
+  }
+
+  if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+    throw toContractError(
+      JSON.stringify((response as { resultXdr?: unknown }).resultXdr ?? response.status),
+    );
+  }
+
+  const success = response as SorobanRpc.Api.GetSuccessfulTransactionResponse;
+  const retval = success.returnValue;
+  return {
+    hash: sent.hash,
+    status: 'SUCCESS',
+    result: retval ? scValToNative(retval) : undefined,
+  };
+}
+
 
 /**
  * Shared helper that polls Soroban RPC `getEvents` and yields decoded events.
@@ -381,33 +461,10 @@ export class PaymentContract {
   // --- Submission ---
 
   /**
-   * Submits a signed transaction and polls until it succeeds or fails.
-   * Returns the decoded result and the transaction hash.
+   * Submits a signed transaction and polls until it succeeds, fails, times out,
+   * or is aborted.
    */
-  async submit(signedXdr: string): Promise<SubmitResult> {
-    const tx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
-    const sent = await this.server.sendTransaction(tx);
-
-    if (sent.status === 'ERROR') {
-      throw this.toError(JSON.stringify(sent.errorResult ?? sent.status));
-    }
-
-    let response = await this.server.getTransaction(sent.hash);
-    while (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
-      await sleep(1000);
-      response = await this.server.getTransaction(sent.hash);
-    }
-
-    if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-      throw this.toError(JSON.stringify(response.resultXdr ?? response.status));
-    }
-
-    const success = response as SorobanRpc.Api.GetSuccessfulTransactionResponse;
-    const retval = success.returnValue;
-    return {
-      hash: sent.hash,
-      status: 'SUCCESS',
-      result: retval ? scValToNative(retval) : undefined,
-    };
+  async submit(signedXdr: string, options?: SubmitOptions): Promise<SubmitResult> {
+    return submitSignedTransaction(this.server, signedXdr, this.networkPassphrase, options);
   }
 }

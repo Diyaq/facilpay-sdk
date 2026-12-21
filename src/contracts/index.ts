@@ -6,6 +6,7 @@ export type {
   Payment,
   PaymentContractOptions,
   PayInstallmentParams,
+  SubmitOptions,
   SubmitResult,
 } from './payment';
 export { EscrowContract } from './escrow';
