@@ -88,9 +88,10 @@ export class SettlementsResource {
    * }
    * ```
    */
-  list(params?: ListSettlementsParams): PagePromise<Settlement> {
+  list(params?: ListSettlementsParams, options?: ResourceRequestOptions): PagePromise<Settlement> {
     return paginate<Settlement>((page) =>
       this.client.get<PageEnvelope<Settlement>>('/v1/settlements', {
+        ...options,
         params: { ...params, page, limit: params?.limit ?? 20 },
       }),
     );
