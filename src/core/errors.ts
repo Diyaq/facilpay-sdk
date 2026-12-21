@@ -70,6 +70,8 @@ export class FacilPayAPIError extends FacilPayError {
   public readonly requestId?: string;
   public readonly correlationId?: string;
   public readonly body?: unknown;
+  /** Field-level validation messages, when the API returns them. */
+  public readonly details: string[];
 
   constructor(
     message: string,
@@ -78,6 +80,7 @@ export class FacilPayAPIError extends FacilPayError {
       requestId?: string;
       correlationId?: string;
       body?: unknown;
+      details?: string[];
     },
   ) {
     super(message);
@@ -86,8 +89,46 @@ export class FacilPayAPIError extends FacilPayError {
     this.requestId = options.requestId;
     this.correlationId = options.correlationId;
     this.body = options.body;
+    this.details = options.details ?? [];
     (this as any)[FACILPAY_API_ERROR_BRAND] = true;
   }
+}
+
+function extractDetailsFromBody(body: unknown): string[] {
+  if (body !== null && typeof body === 'object') {
+    const message = (body as { message?: unknown }).message;
+    if (Array.isArray(message)) {
+      return message.filter((m): m is string => typeof m === 'string');
+    }
+  }
+  return [];
+}
+
+function extractMessageFromBody(body: unknown, status: number): string {
+  if (typeof body === 'string' && body.length > 0) return body;
+  if (body !== null && typeof body === 'object') {
+    const message = (body as { message?: unknown }).message;
+    if (typeof message === 'string' && message.length > 0) return message;
+    if (Array.isArray(message)) {
+      const parts = message.filter((m): m is string => typeof m === 'string');
+      if (parts.length > 0) return parts.join('; ');
+    }
+  }
+  return `Request failed with status ${status}`;
+}
+
+export function createApiError(
+  status: number,
+  options: { body?: unknown; requestId?: string; correlationId?: string; retryAfter?: number } = {},
+): FacilPayAPIError {
+  const { body, requestId, correlationId } = options;
+  return new FacilPayAPIError(extractMessageFromBody(body, status), {
+    status,
+    requestId,
+    correlationId,
+    body,
+    details: extractDetailsFromBody(body),
+  });
 }
 
 function hasBrand(err: unknown, brand: symbol): boolean {

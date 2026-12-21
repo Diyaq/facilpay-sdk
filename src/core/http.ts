@@ -149,6 +149,16 @@ function getEnvironmentLogger(): Logger | undefined {
   return console;
 }
 
+function extractErrorDetails(body: unknown): string[] {
+  if (body !== null && typeof body === 'object') {
+    const message = (body as { message?: unknown }).message;
+    if (Array.isArray(message)) {
+      return message.filter((m): m is string => typeof m === 'string');
+    }
+  }
+  return [];
+}
+
 /**
  * Resolve the message for a failed response, preferring the API's own
  * `message` field when the body carries one.
@@ -161,6 +171,10 @@ function extractErrorMessage(body: unknown, status: number): string {
     const message = (body as { message?: unknown }).message;
     if (typeof message === 'string' && message.length > 0) {
       return message;
+    }
+    if (Array.isArray(message)) {
+      const parts = message.filter((m): m is string => typeof m === 'string');
+      if (parts.length > 0) return parts.join('; ');
     }
   }
   return `Request failed with status ${status}`;

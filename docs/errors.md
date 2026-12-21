@@ -14,7 +14,7 @@ Every error the SDK throws is an instance of `FacilPayError`, so one `instanceof
 FacilPayError                         code?
 ├── FacilPayValidationError           code?            (client-side, no request sent)
 ├── FacilPayConnectionError           cause?           (network failure, timeout, abort)
-├── FacilPayAPIError                  status, requestId?, correlationId?, body?
+├── FacilPayAPIError                  status, requestId?, correlationId?, body?, details
 └── FacilPaySignatureVerificationError                 (webhook signature checks)
 ```
 
@@ -23,7 +23,7 @@ FacilPayError                         code?
 | `FacilPayError`                      | Base class. Also thrown directly for SDK-level failures, e.g. invalid recurring payment state transitions (`code: 'recurring_payment_invalid_state'`). | `message`, `code`                              |
 | `FacilPayValidationError`            | Parameters fail client-side validation **before any request is made**: invalid idempotency key (`code: 'invalid_idempotency_key'`), invalid payment amount/currency/metadata/splits, missing Stellar parameters, `fundTestnet` with a live key. | `message`, `code`                              |
 | `FacilPayConnectionError`            | The API could not be reached: DNS/network failure, the request exceeded its `timeout`, or it was aborted through an `AbortSignal`. | `message`, `cause` (the original error)        |
-| `FacilPayAPIError`                   | The API answered with a non-2xx status.                                                   | `status`, `requestId`, `correlationId`, `body` |
+| `FacilPayAPIError`                   | The API answered with a non-2xx status.                                                   | `status`, `requestId`, `correlationId`, `body`, `details` |
 | `FacilPaySignatureVerificationError` | A webhook signature header is missing, malformed, stale, or does not match the secret(s). | `message`                                      |
 
 All error classes are exported from the package root:
@@ -40,7 +40,7 @@ import {
 
 ## HTTP status mapping
 
-When the API responds with a non-2xx status, the SDK throws a `FacilPayAPIError` whose `status` is the HTTP status code and whose `body` is the parsed response body (the API's own `message` is used as the error message when present). Branch on `status` to decide what to do:
+When the API responds with a non-2xx status, the SDK throws a `FacilPayAPIError` whose `status` is the HTTP status code and whose `body` is the parsed response body (the API's own `message` is used as the error message when present). When the API returns field-level validation messages as a string array (common for `400`/`422` responses), the SDK joins them into `message` and also exposes the individual strings as `details`. Branch on `status` to decide what to do:
 
 | Status | Meaning                                                         | Error class        | Retried automatically?                         |
 | ------ | --------------------------------------------------------------- | ------------------ | ---------------------------------------------- |
@@ -120,7 +120,11 @@ try {
         return notFound();
       case 409:
       case 422:
-        // State conflict or rejected parameters. Inspect `err.body`.
+        // State conflict or rejected parameters. `err.details` carries
+        // field-level validation messages when the API returns them.
+        if (err.details.length > 0) {
+          return badRequest({ message: err.message, fields: err.details });
+        }
         return conflict(err.body);
       case 429:
         // Rate limited even after automatic retries: slow down.
