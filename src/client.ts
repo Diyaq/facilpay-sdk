@@ -1,4 +1,4 @@
-import { HttpClient, type HttpClientOptions } from './core/http';
+import { HttpClient, validateAppInfo, type HttpClientOptions } from './core/http';
 import { FacilPayError } from './core/errors';
 import { ApiKeysResource } from './resources/api-keys';
 import { CurrenciesResource } from './resources/currencies';
@@ -13,6 +13,12 @@ import { WebhooksResource } from './resources/webhooks';
 
 export type FacilPayEnvironment = 'test' | 'live';
 
+export interface AppInfo {
+  name: string;
+  version?: string;
+  url?: string;
+}
+
 export interface FacilPayOptions extends HttpClientOptions {
   apiKey?: string;
   /**
@@ -20,6 +26,8 @@ export interface FacilPayOptions extends HttpClientOptions {
    * `paymentLinks.checkoutUrl()`. Defaults to `''` (relative links).
    */
   checkoutBaseUrl?: string;
+  /** Identifies a plugin/integration built on top of the SDK. */
+  appInfo?: AppInfo;
 }
 
 /**
@@ -32,6 +40,7 @@ export interface FacilPayOverrideOptions {
   maxRetries?: number;
   apiKey?: string;
   headers?: Record<string, string>;
+  appInfo?: AppInfo;
 }
 
 const TEST_KEY_PREFIX = 'fp_test_';
@@ -106,6 +115,10 @@ function validateOptions(options: FacilPayOptions): void {
     throw new FacilPayError(
       'No `fetch` implementation found. This runtime does not provide a global `fetch`; pass one via the `fetch` option (e.g. `new FacilPay({ fetch: nodeFetch })`) or upgrade to Node.js 18+.',
     );
+  }
+
+  if (options.appInfo !== undefined) {
+    validateAppInfo(options.appInfo);
   }
 }
 
@@ -194,6 +207,9 @@ export class FacilPay {
         ...this.#options.headers,
         ...overrides.headers,
       };
+    }
+    if (overrides.appInfo !== undefined) {
+      nextOptions.appInfo = overrides.appInfo;
     }
 
     return new FacilPay(nextOptions);

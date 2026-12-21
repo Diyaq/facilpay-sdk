@@ -58,6 +58,12 @@ export interface Logger {
   error?: (...args: (string | object)[]) => unknown;
 }
 
+export interface AppInfo {
+  name: string;
+  version?: string;
+  url?: string;
+}
+
 export interface HttpClientOptions {
   baseUrl?: string;
   apiKey?: string;
@@ -74,6 +80,8 @@ export interface HttpClientOptions {
    * `DELETE`) are only retried when an `Idempotency-Key` is present.
    */
   maxRetries?: number;
+  /** Identifies a plugin/integration built on top of the SDK. */
+  appInfo?: AppInfo;
 }
 
 export interface HttpResponse<T> {
@@ -133,6 +141,29 @@ export function isRawBody(body: unknown): body is FormData | Blob {
     (typeof FormData !== 'undefined' && body instanceof FormData) ||
     (typeof Blob !== 'undefined' && body instanceof Blob)
   );
+}
+
+function hasInvalidHeaderValue(value: string): boolean {
+  return /[\r\n]/.test(value);
+}
+
+export function validateAppInfo(appInfo: AppInfo): void {
+  if (typeof appInfo.name !== 'string' || appInfo.name.trim().length === 0 || hasInvalidHeaderValue(appInfo.name)) {
+    throw new FacilPayError('Invalid `appInfo.name`: expected a non-empty string without line breaks.');
+  }
+  if (appInfo.version !== undefined && (typeof appInfo.version !== 'string' || appInfo.version.length === 0 || hasInvalidHeaderValue(appInfo.version))) {
+    throw new FacilPayError('Invalid `appInfo.version`: expected a string without line breaks.');
+  }
+  if (appInfo.url !== undefined && (typeof appInfo.url !== 'string' || appInfo.url.length === 0 || hasInvalidHeaderValue(appInfo.url))) {
+    throw new FacilPayError('Invalid `appInfo.url`: expected a string without line breaks.');
+  }
+}
+
+export function formatAppInfo(appInfo: AppInfo): string {
+  let out = appInfo.name.trim();
+  if (appInfo.version) out += `/${appInfo.version.trim()}`;
+  if (appInfo.url) out += ` (${appInfo.url.trim()})`;
+  return out;
 }
 
 function serializeBody(body: unknown): BodyInit | undefined {
@@ -290,8 +321,12 @@ export class HttpClient {
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
   private readonly logger?: Logger;
+  private readonly appInfo?: AppInfo;
 
   constructor(options: HttpClientOptions = {}) {
+    if (options.appInfo) {
+      validateAppInfo(options.appInfo);
+    }
     this.baseUrl = stripTrailingSlashes(options.baseUrl ?? DEFAULT_BASE_URL);
     this.version = options.version ?? VERSION;
     this.timeout = options.timeout ?? DEFAULT_TIMEOUT;
@@ -300,6 +335,7 @@ export class HttpClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
     this.logger = options.logger ?? getEnvironmentLogger();
+    this.appInfo = options.appInfo;
   }
 
   private buildHeaders(
@@ -308,13 +344,16 @@ export class HttpClient {
     correlationId?: string,
     rawBody = false,
   ): Record<string, string> {
+    const userAgent = this.appInfo
+      ? `${clientUserAgent(this.version)} ${formatAppInfo(this.appInfo)}`
+      : clientUserAgent(this.version);
     const headers: Record<string, string> = {
       // Raw (FormData/Blob) bodies let `fetch` set the Content-Type so the
       // multipart boundary is correct.
       ...(rawBody ? {} : { 'Content-Type': 'application/json' }),
       Accept: 'application/json',
-      'User-Agent': clientUserAgent(this.version),
-      'X-FacilPay-Client': clientUserAgent(this.version),
+      'User-Agent': userAgent,
+      'X-FacilPay-Client': userAgent,
       ...this.defaultHeaders,
       ...extra,
     };
