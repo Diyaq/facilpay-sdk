@@ -86,6 +86,11 @@ export interface HttpClientOptions {
    * sleeps. When unset, no total budget is enforced (current behaviour).
    */
   totalTimeout?: number;
+  /**
+   * Maximum number of in-flight requests. When exceeded, requests wait in a
+   * FIFO queue. Unlimited by default.
+   */
+  maxConcurrency?: number;
 }
 
 export interface HttpResponse<T> {
@@ -276,16 +281,26 @@ export function isRetryableStatus(status: number, body?: unknown): boolean {
   return false;
 }
 
+type ConcurrencyWaiter = {
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+};
+
 export class HttpClient {
   readonly baseUrl: string;
   readonly version: string;
   readonly timeout: number;
   readonly maxRetries: number;
   readonly totalTimeout?: number;
+  readonly maxConcurrency?: number;
   private readonly apiKey?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
   private readonly logger?: Logger;
+  private inFlight = 0;
+  private readonly waitQueue: ConcurrencyWaiter[] = [];
 
   constructor(options: HttpClientOptions = {}) {
     this.baseUrl = stripTrailingSlashes(options.baseUrl ?? DEFAULT_BASE_URL);
@@ -293,6 +308,7 @@ export class HttpClient {
     this.timeout = options.timeout ?? DEFAULT_TIMEOUT;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.totalTimeout = options.totalTimeout;
+    this.maxConcurrency = options.maxConcurrency;
     this.apiKey = options.apiKey;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
@@ -334,6 +350,52 @@ export class HttpClient {
     }
   }
 
+  private acquireConcurrencySlot(signal?: AbortSignal): Promise<void> {
+    if (this.maxConcurrency === undefined) return Promise.resolve();
+    if (this.inFlight < this.maxConcurrency) {
+      this.inFlight += 1;
+      return Promise.resolve();
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      const waiter: ConcurrencyWaiter = { resolve, reject, signal };
+      const onAbort = (): void => {
+        const index = this.waitQueue.indexOf(waiter);
+        if (index >= 0) {
+          this.waitQueue.splice(index, 1);
+        }
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      waiter.onAbort = onAbort;
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      this.waitQueue.push(waiter);
+    });
+  }
+
+  private releaseConcurrencySlot(): void {
+    if (this.maxConcurrency === undefined) return;
+
+    const next = this.waitQueue.shift();
+    if (next) {
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener('abort', next.onAbort);
+      }
+      // Hand off the slot to the next waiter (inFlight stays the same).
+      next.resolve();
+      return;
+    }
+
+    this.inFlight = Math.max(0, this.inFlight - 1);
+  }
+
   private isRetryableRequest(
     method: HttpMethod,
     headers: Record<string, string>,
@@ -349,6 +411,45 @@ export class HttpClient {
   }
 
   async request<T = unknown, TBody = unknown>(
+    options: RequestOptions<TBody>,
+  ): Promise<HttpResponse<T>> {
+    const {
+      method = 'GET',
+      path,
+      query,
+      body,
+      headers,
+      idempotencyKey: providedIdempotencyKey,
+      correlationId,
+      signal,
+      responseType = 'json',
+      timeout = this.timeout,
+      maxRetries = this.maxRetries,
+      totalTimeout = this.totalTimeout,
+    } = options;
+
+    await this.acquireConcurrencySlot(signal);
+    try {
+      return await this._requestWithRetries<T, TBody>({
+        method,
+        path,
+        query,
+        body,
+        headers,
+        idempotencyKey: providedIdempotencyKey,
+        correlationId,
+        signal,
+        responseType,
+        timeout,
+        maxRetries,
+        totalTimeout,
+      });
+    } finally {
+      this.releaseConcurrencySlot();
+    }
+  }
+
+  private async _requestWithRetries<T = unknown, TBody = unknown>(
     options: RequestOptions<TBody>,
   ): Promise<HttpResponse<T>> {
     const {

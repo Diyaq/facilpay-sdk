@@ -27,6 +27,7 @@ const facilpay = new FacilPay({
 | `timeout`         | `number` (ms)            | `30000`                                  | `10_000`                                    |
 | `maxRetries`      | `number`                 | `2`                                      | `0` (disable retries)                       |
 | `totalTimeout`    | `number` (ms)            | unset (no total budget)                  | `15_000`                                    |
+| `maxConcurrency`  | `number`                 | unset (unlimited)                        | `10`                                        |
 | `fetch`           | `typeof fetch`           | `globalThis.fetch`                       | `proxyFetch`                                |
 | `headers`         | `Record<string, string>` | `{}`                                     | `{ 'X-Correlation-Id': 'checkout' }`        |
 | `logger`          | `Logger`                 | `console` when `FACILPAY_LOG=debug`, else none | `console`                             |
@@ -79,6 +80,14 @@ past the budget, no retry is started and the last error is thrown instead.
 When unset, there is no total budget (current behaviour). It can be overridden
 per call with the `totalTimeout` request option. It must be a positive,
 finite number.
+
+### `maxConcurrency`
+
+Maximum number of in-flight requests the client will start at once. When the
+limit is reached, additional requests wait in a FIFO queue inside
+`HttpClient`. Aborting a queued request removes it from the queue without
+sending it. A slot is released on success, failure, timeout, or abort. When
+unset, concurrency is unlimited. It must be a positive integer.
 
 ### `fetch`
 

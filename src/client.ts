@@ -93,6 +93,19 @@ function validateOptions(options: FacilPayOptions): void {
     }
   }
 
+  if (options.maxConcurrency !== undefined) {
+    const { maxConcurrency } = options;
+    if (
+      typeof maxConcurrency !== 'number' ||
+      !Number.isInteger(maxConcurrency) ||
+      maxConcurrency < 1
+    ) {
+      throw new FacilPayError(
+        `Invalid \`maxConcurrency\` option: expected a positive integer, received ${String(maxConcurrency)}.`,
+      );
+    }
+  }
+
   if (baseUrl !== undefined) {
     let protocol: string | undefined;
     try {
