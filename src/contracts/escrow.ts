@@ -14,6 +14,8 @@ import {
 import { FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
 import type { FacilPayNetwork, SubmitResult } from './payment';
 import { subscribeToContractEvents } from './events';
+import { ContractSigningError } from './signer';
+import type { ContractSigner, SignAndSubmitOptions } from './signer';
 import type { ContractEvent, ContractEventOptions } from './events';
 
 export interface EscrowContractOptions {
@@ -223,6 +225,26 @@ export class EscrowContract {
   }
 
   // --- Submission ---
+
+  /**
+   * Signs an unsigned transaction with a wallet signer and submits it.
+   */
+  async signAndSubmit(
+    tx: Transaction | string,
+    signer: ContractSigner,
+    options?: SignAndSubmitOptions,
+  ): Promise<SubmitResult> {
+    const xdr = typeof tx === 'string' ? tx : tx.toXDR();
+    const networkPassphrase = options?.networkPassphrase ?? this.networkPassphrase;
+    let signedXdr: string;
+    try {
+      signedXdr = await signer.signTransaction(xdr, { networkPassphrase });
+    } catch (err) {
+      throw new ContractSigningError('Wallet failed to sign the transaction', { cause: err });
+    }
+    return this.submit(signedXdr);
+  }
+
 
   /**
    * Submits a signed transaction and polls until it succeeds or fails.

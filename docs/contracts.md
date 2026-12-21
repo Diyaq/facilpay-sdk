@@ -226,6 +226,53 @@ For testing, create accounts on testnet:
 2. Fund via [Stellar Testnet Friendbot](https://friendbot.stellar.org)
 3. Or use FacilPay's `fundTestnet()` if you have a test API key
 
+## Wallet Signer
+
+Use `signAndSubmit()` to connect a browser wallet without handling XDR manually.
+The SDK does not depend on any wallet library; pass any object that implements
+`ContractSigner`.
+
+```ts
+import { PaymentContract, type ContractSigner } from '@facilpay/sdk/contracts';
+
+// Freighter adapter (example)
+const freighterSigner: ContractSigner = {
+  async signTransaction(xdr, { networkPassphrase }) {
+    const freighter = (window as any).freighterApi;
+    const { signedTxXdr } = await freighter.signTransaction(xdr, { networkPassphrase });
+    return signedTxXdr;
+  },
+};
+
+const contract = new PaymentContract({
+  contractId: 'CA...',
+  network: 'testnet',
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+});
+
+const tx = await contract.createPayment({
+  customer: customerAddress,
+  merchant: merchantAddress,
+  token: tokenContractId,
+  amount: 100_0000000n,
+});
+
+const result = await contract.signAndSubmit(tx, freighterSigner);
+```
+
+For servers and tests, use the built-in `keypairSigner()` helper:
+
+```ts
+import { keypairSigner } from '@facilpay/sdk/contracts';
+import { Keypair } from '@stellar/stellar-sdk';
+
+const signer = keypairSigner(Keypair.fromSecret(process.env.SIGNER_SECRET!));
+const result = await contract.signAndSubmit(tx, signer);
+```
+
+If the wallet rejects the request, `signAndSubmit()` throws a `ContractSigningError`
+with the original wallet error available as `error.cause`.
+
 ## Escrow Contract (Wallet Flow)
 
 `EscrowContract` supports the same unsigned-transaction flow as the other contract bindings.

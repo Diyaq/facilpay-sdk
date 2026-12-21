@@ -71,6 +71,8 @@ export interface SubmitResult {
 }
 
 export type { ContractEvent, ContractEventOptions, ContractEventsOptions } from './events';
+import { ContractSigningError } from './signer';
+import type { ContractSigner, SignAndSubmitOptions } from './signer';
 export { subscribeToContractEvents } from './events';
 import { subscribeToContractEvents } from './events';
 import type { ContractEvent, ContractEventOptions } from './events';
@@ -219,6 +221,26 @@ export class PaymentContract {
   }
 
   // --- Submission ---
+
+  /**
+   * Signs an unsigned transaction with a wallet signer and submits it.
+   */
+  async signAndSubmit(
+    tx: Transaction | string,
+    signer: ContractSigner,
+    options?: SignAndSubmitOptions,
+  ): Promise<SubmitResult> {
+    const xdr = typeof tx === 'string' ? tx : tx.toXDR();
+    const networkPassphrase = options?.networkPassphrase ?? this.networkPassphrase;
+    let signedXdr: string;
+    try {
+      signedXdr = await signer.signTransaction(xdr, { networkPassphrase });
+    } catch (err) {
+      throw new ContractSigningError('Wallet failed to sign the transaction', { cause: err });
+    }
+    return this.submit(signedXdr);
+  }
+
 
   /**
    * Submits a signed transaction and polls until it succeeds or fails.
