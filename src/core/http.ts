@@ -65,6 +65,21 @@ export interface Logger {
   error?: (...args: (string | object)[]) => unknown;
 }
 
+/** Minimal OpenTelemetry-compatible span shape (structural, no runtime dep). */
+export interface FacilPaySpan {
+  setAttribute(key: string, value: string | number | boolean): unknown;
+  setStatus(status: { code: number; message?: string }): unknown;
+  recordException(exception: unknown): unknown;
+  end(): void;
+}
+
+/** Minimal OpenTelemetry-compatible tracer shape (structural, no runtime dep). */
+export interface FacilPayTracer {
+  startSpan(name: string, options?: unknown): FacilPaySpan;
+}
+
+const OTEL_STATUS_ERROR = 2;
+
 export interface HttpClientOptions {
   baseUrl?: string;
   apiKey?: string;
@@ -91,6 +106,11 @@ export interface HttpClientOptions {
    * FIFO queue. Unlimited by default.
    */
   maxConcurrency?: number;
+  /**
+   * OpenTelemetry-compatible tracer used to create one span per SDK call.
+   * Typed structurally so `@opentelemetry/api` is not required at runtime.
+   */
+  tracer?: FacilPayTracer;
 }
 
 export interface HttpResponse<T> {
@@ -299,6 +319,7 @@ export class HttpClient {
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
   private readonly logger?: Logger;
+  private readonly tracer?: FacilPayTracer;
   private inFlight = 0;
   private readonly waitQueue: ConcurrencyWaiter[] = [];
 
@@ -313,6 +334,7 @@ export class HttpClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
     this.logger = options.logger ?? getEnvironmentLogger();
+    this.tracer = options.tracer;
   }
 
   private buildHeaders(
@@ -428,9 +450,13 @@ export class HttpClient {
       totalTimeout = this.totalTimeout,
     } = options;
 
+    const span = this.tracer?.startSpan('facilpay.request');
+    span?.setAttribute('facilpay.method', method);
+    span?.setAttribute('facilpay.path', path);
+
     await this.acquireConcurrencySlot(signal);
     try {
-      return await this._requestWithRetries<T, TBody>({
+      const response = await this._requestWithRetries<T, TBody>({
         method,
         path,
         query,
@@ -443,7 +469,14 @@ export class HttpClient {
         timeout,
         maxRetries,
         totalTimeout,
-      });
+      }, span);
+      span?.end();
+      return response;
+    } catch (error) {
+      span?.recordException(error);
+      span?.setStatus({ code: OTEL_STATUS_ERROR, message: error instanceof Error ? error.message : String(error) });
+      span?.end();
+      throw error;
     } finally {
       this.releaseConcurrencySlot();
     }
@@ -451,6 +484,7 @@ export class HttpClient {
 
   private async _requestWithRetries<T = unknown, TBody = unknown>(
     options: RequestOptions<TBody>,
+    span?: FacilPaySpan,
   ): Promise<HttpResponse<T>> {
     const {
       method = 'GET',
@@ -492,6 +526,7 @@ export class HttpClient {
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+      span?.setAttribute('facilpay.attempt_count', attempt);
       const remaining = deadline !== undefined ? deadline - Date.now() : undefined;
       if (remaining !== undefined && remaining <= 0) {
         if (lastError instanceof Error) throw lastError;
@@ -555,6 +590,8 @@ export class HttpClient {
               correlationId: responseCorrelationId,
             },
           );
+          span?.setAttribute('http.status_code', response.status);
+          if (requestId) span?.setAttribute('facilpay.request_id', requestId);
 
           if (
             attempt <= maxRetries &&
@@ -602,6 +639,8 @@ export class HttpClient {
           response: { headers: responseHeaders, body: responseBody },
         });
         const data = responseBody as T;
+        span?.setAttribute('http.status_code', response.status);
+        if (requestId) span?.setAttribute('facilpay.request_id', requestId);
         cleanupAttempt();
         return {
           data,

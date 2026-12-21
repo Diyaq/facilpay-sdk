@@ -28,6 +28,7 @@ const facilpay = new FacilPay({
 | `maxRetries`      | `number`                 | `2`                                      | `0` (disable retries)                       |
 | `totalTimeout`    | `number` (ms)            | unset (no total budget)                  | `15_000`                                    |
 | `maxConcurrency`  | `number`                 | unset (unlimited)                        | `10`                                        |
+| `tracer`          | OpenTelemetry-like tracer| unset (no tracing)                       | `trace.getTracer('app')`                    |
 | `fetch`           | `typeof fetch`           | `globalThis.fetch`                       | `proxyFetch`                                |
 | `headers`         | `Record<string, string>` | `{}`                                     | `{ 'X-Correlation-Id': 'checkout' }`        |
 | `logger`          | `Logger`                 | `console` when `FACILPAY_LOG=debug`, else none | `console`                             |
@@ -88,6 +89,27 @@ limit is reached, additional requests wait in a FIFO queue inside
 `HttpClient`. Aborting a queued request removes it from the queue without
 sending it. A slot is released on success, failure, timeout, or abort. When
 unset, concurrency is unlimited. It must be a positive integer.
+
+### `tracer`
+
+An OpenTelemetry-compatible tracer (structurally typed, no
+`@opentelemetry/api` runtime dependency). When provided, the SDK creates one
+span per SDK call named `facilpay.request` with `facilpay.method`,
+`facilpay.path`, `http.status_code`, `facilpay.attempt_count`, and
+`facilpay.request_id` (when available). Failed calls record the exception and
+set the span status to error. API keys, request bodies, and customer emails
+are never added as span attributes. When unset, there is no tracing behavior
+change.
+
+```ts
+import { trace } from '@opentelemetry/api';
+import { FacilPay } from '@facilpay/sdk';
+
+const facilpay = new FacilPay({
+  apiKey: process.env.FACILPAY_API_KEY!,
+  tracer: trace.getTracer('facilpay-sdk'),
+});
+```
 
 ### `fetch`
 
