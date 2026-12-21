@@ -1,12 +1,7 @@
-import type { HttpClient } from '../core/http';
-import type { PageEnvelope, PagePromise } from '../core/pagination';
+import type { HttpClient, ResponsePromise } from '../core/http';
+import { paginate, type PageEnvelope, type PagePromise } from '../core/pagination';
 import type { ResourceRequestOptions } from './request-options';
-import {
-  constructEvent,
-  type ConstructEventOptions,
-  type WebhookPayload,
-} from '../webhooks/verify';
-import type { FacilPayEvent, WebhookEventType } from '../webhooks/events';
+import type { WebhookEventType } from '../webhooks/events';
 
 /**
  * Supported webhook event names.
@@ -139,8 +134,8 @@ export class WebhooksResource {
    * });
    * ```
    */
-  create(params: CreateWebhookParams, options?: ResourceRequestOptions): Promise<WebhookEndpoint> {
-    return this.http.request<WebhookEndpoint>({
+  create(params: CreateWebhookParams, options?: ResourceRequestOptions): ResponsePromise<WebhookEndpoint> {
+    return this.http.requestData<WebhookEndpoint>({
       method: 'POST',
       path: '/v1/webhooks',
       body: params,
@@ -163,8 +158,8 @@ export class WebhooksResource {
    * const endpoints = await facilpay.webhooks.list();
    * ```
    */
-  list(options?: ResourceRequestOptions): Promise<WebhookEndpoint[]> {
-    return this.http.request<WebhookEndpoint[]>({
+  list(options?: ResourceRequestOptions): ResponsePromise<WebhookEndpoint[]> {
+    return this.http.requestData<WebhookEndpoint[]>({
       method: 'GET',
       path: '/v1/webhooks',
       ...options,
@@ -187,8 +182,8 @@ export class WebhooksResource {
    * const endpoint = await facilpay.webhooks.retrieve('wh_123');
    * ```
    */
-  retrieve(id: string, options?: ResourceRequestOptions): Promise<WebhookEndpoint> {
-    return this.http.request<WebhookEndpoint>({
+  retrieve(id: string, options?: ResourceRequestOptions): ResponsePromise<WebhookEndpoint> {
+    return this.http.requestData<WebhookEndpoint>({
       method: 'GET',
       path: `/v1/webhooks/${id}`,
       ...options,
@@ -220,12 +215,13 @@ export class WebhooksResource {
     params?: ListWebhookDeliveriesParams,
     options?: ResourceRequestOptions,
   ): PagePromise<WebhookDelivery> {
-    return this.http.request<PageEnvelope<WebhookDelivery>>({
-      method: 'GET',
-      path: `/v1/webhooks/${id}/deliveries`,
-      query: params,
-      ...options,
-    }) as PagePromise<WebhookDelivery>;
+    const limit = params?.limit ?? 20;
+    return paginate<WebhookDelivery>((page) =>
+      this.http.get<PageEnvelope<WebhookDelivery>>(`/v1/webhooks/${id}/deliveries`, {
+        params: { ...params, page, limit },
+        ...options,
+      }),
+    );
   }
 
   /**
@@ -254,8 +250,8 @@ export class WebhooksResource {
     id: string,
     params?: RetryFailedDeliveriesParams,
     options?: ResourceRequestOptions,
-  ): Promise<RetryFailedDeliveriesResult> {
-    return this.http.request<RetryFailedDeliveriesResult>({
+  ): ResponsePromise<RetryFailedDeliveriesResult> {
+    return this.http.requestData<RetryFailedDeliveriesResult>({
       method: 'POST',
       path: `/v1/webhooks/${id}/deliveries/retry`,
       body: params,
@@ -284,8 +280,8 @@ export class WebhooksResource {
     id: string,
     params: UpdateWebhookParams,
     options?: ResourceRequestOptions,
-  ): Promise<WebhookEndpoint> {
-    return this.http.request<WebhookEndpoint>({
+  ): ResponsePromise<WebhookEndpoint> {
+    return this.http.requestData<WebhookEndpoint>({
       method: 'PATCH',
       path: `/v1/webhooks/${id}`,
       body: params,
@@ -309,8 +305,8 @@ export class WebhooksResource {
    * await facilpay.webhooks.delete('wh_123');
    * ```
    */
-  delete(id: string, options?: ResourceRequestOptions): Promise<void> {
-    return this.http.request<void>({
+  delete(id: string, options?: ResourceRequestOptions): ResponsePromise<void> {
+    return this.http.requestData<void>({
       method: 'DELETE',
       path: `/v1/webhooks/${id}`,
       ...options,
@@ -323,4 +319,16 @@ export class WebhooksResource {
    * `POST /v1/webhooks/:id/test`
    *
    * @param id - Webhook endpoint id.
-   * @param options - Per-requ
+   * @param options - Per-request options (headers, idempotency key, signal, timeout, ...).
+   * @returns Whether the test delivery was accepted and any error detail.
+   * @throws {FacilPayAPIError} When the webhook endpoint does not exist (`404`) or the API rejects the request.
+   * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
+   */
+  test(id: string, options?: ResourceRequestOptions): ResponsePromise<WebhookTestResult> {
+    return this.http.requestData<WebhookTestResult>({
+      method: 'POST',
+      path: `/v1/webhooks/${encodeURIComponent(id)}/test`,
+      ...options,
+    });
+  }
+}

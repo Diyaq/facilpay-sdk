@@ -165,10 +165,9 @@ const facilpay = new FacilPay({
 | `timeout`    | `number`                 | `30000`                   | Request timeout in milliseconds                 |
 | `fetch`      | `typeof fetch`           | `globalThis.fetch`        | Custom fetch implementation                     |
 | `headers`    | `Record<string, string>` | `{}`                      | Extra headers sent with every request           |
-| `logger`     | `Logger`                 | `undefined`               | Receives request/response debug logs            |
-
-> [!NOTE]
-> `maxRetries` is **planned** and not yet part of the `FacilPay` constructor options — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
+| `logger`     | `Logger`                | `undefined`               | Receives request/response debug logs            |
+| `retry`      | `RetryOptions`          | default policy            | Retry count, backoff delays and retry predicate |
+| `maxRetries` | `number`                | `2`                       | Shorthand for `retry.maxRetries`                |
 
 See [docs/configuration.md](docs/configuration.md) for the full reference, including environment variables, custom `fetch` for proxies and edge runtimes.
 
@@ -194,8 +193,39 @@ const fetched = await facilpay.payments.retrieve(payment.id);
 const qr = await facilpay.payments.getQrCode(payment.id);
 ```
 
+Pass your metadata shape as a type argument to get strongly typed metadata back:
+
+```ts
+type OrderMetadata = { orderId: string; source: string };
+
+const payment = await facilpay.payments.create<OrderMetadata>({
+  amount: 49.99,
+  currency: 'USD',
+  metadata: { orderId: 'order_12345', source: 'store' },
+});
+
+payment.metadata?.orderId; // string | undefined
+```
+
+The same metadata generic is available on payment links, recurring payments,
+and their webhook event types. Metadata defaults to `Record<string, string>`.
+
 > [!NOTE]
 > `payments.list` and `payments.retrieve` are **planned** and not yet exported by the SDK — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71). The `payments.create` and `payments.getQrCode` calls above reflect the current surface.
+
+### Amount Helpers
+
+Use decimal strings for exact conversions; USDC and XLM use 7 decimal places,
+while other currency codes use 2. Extra fractional digits round half away from
+zero.
+
+```ts
+import { formatAmount, fromMinorUnits, toMinorUnits } from '@facilpay/sdk';
+
+const minor = toMinorUnits('0.1', 'USD') + toMinorUnits('0.2', 'USD'); // 30n
+const decimal = fromMinorUnits(minor, 'USD'); // '0.30'
+const formatted = formatAmount(decimal, 'USD', 'en-US'); // '$0.30'
+```
 
 ### Payment Links
 
@@ -293,6 +323,38 @@ try {
 }
 ```
 
+## Response Metadata
+
+Use `.withResponse()` to read the HTTP response alongside the usual response
+body. `rateLimit` contains the numeric `X-RateLimit-*` headers when provided.
+
+```ts
+const { data: payment, response } = await facilpay.payments
+  .create({ amount: 49.99, currency: 'USD' })
+  .withResponse();
+
+console.log(payment.id, response.rateLimit?.remaining);
+```
+
+The client-level `onResponse` hook observes every HTTP response, including
+429 responses that are retried. It can also be set in per-request options.
+
+```ts
+import { FacilPay } from '@facilpay/sdk';
+
+const client = new FacilPay({
+  apiKey: process.env.FACILPAY_API_KEY,
+  onResponse(response) {
+    if (response.rateLimit) {
+      console.log('Requests remaining:', response.rateLimit.remaining);
+    }
+  },
+});
+```
+
+For a final 429 response, `FacilPayRateLimitError` exposes `retryAfter`
+(seconds, when provided by `Retry-After`) and `rateLimit`.
+
 ## Idempotency & Retries
 
 Payment creation automatically sends an `Idempotency-Key` header. Pass your own to control retries:
@@ -304,8 +366,31 @@ await facilpay.payments.create(
 );
 ```
 
-> [!NOTE]
-> Automatic retries with exponential backoff are **planned** and not yet implemented — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
+Configure retry count and delay bounds with the `retry` option. `maxRetries`
+remains available as a shorthand.
+
+```ts
+import { FacilPay, FacilPayAPIError } from '@facilpay/sdk';
+
+const client = new FacilPay({
+  apiKey: process.env.FACILPAY_API_KEY,
+  retry: {
+    maxRetries: 5,
+    baseDelay: 1_000,
+    maxDelay: 30_000,
+  },
+});
+
+await client.payments.create(
+  { amount: 49.99, currency: 'USD' },
+  {
+    idempotencyKey: 'order_12345',
+    retry: {
+      retryOn: (error) => error instanceof FacilPayAPIError && error.status === 503,
+    },
+  },
+);
+```
 
 ## Pagination
 

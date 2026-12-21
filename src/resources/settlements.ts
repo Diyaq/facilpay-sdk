@@ -1,4 +1,4 @@
-import type { HttpClient } from '../core/http';
+import type { HttpClient, ResponsePromise } from '../core/http';
 import { paginate, type PageEnvelope, type PagePromise } from '../core/pagination';
 import type { PaginationParams } from '../types';
 import type { ResourceRequestOptions } from './request-options';
@@ -113,7 +113,7 @@ export class SettlementsResource {
    * const settlement = await facilpay.settlements.retrieve('stl_123');
    * ```
    */
-  retrieve(id: string, options?: ResourceRequestOptions): Promise<Settlement> {
+  retrieve(id: string, options?: ResourceRequestOptions): ResponsePromise<Settlement> {
     return this.client.get<Settlement>(
       `/v1/settlements/${encodeURIComponent(id)}`,
       options,

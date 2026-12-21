@@ -19,7 +19,7 @@ export class FacilPayError extends Error {
  */
 export class FacilPayValidationError extends FacilPayError {
   /** Machine-readable failure code, when available. */
-  public readonly code?: string;
+  public override readonly code?: string;
 
   constructor(message: string, options?: { code?: string }) {
     super(message, options);
@@ -83,4 +83,34 @@ export class FacilPayAPIError extends FacilPayError {
   }
 }
 
+/** Rate-limit values returned by the FacilPay API response headers. */
+export interface RateLimitInfo {
+  limit?: number;
+  remaining?: number;
+  /** Unix timestamp in seconds when the current rate-limit window resets. */
+  reset?: number;
+}
+
+/** Thrown when the API rejects a request because its rate limit was exceeded. */
+export class FacilPayRateLimitError extends FacilPayAPIError {
+  /** Retry delay in seconds from the `Retry-After` header, when present. */
+  public readonly retryAfter?: number;
+  public readonly rateLimit?: RateLimitInfo;
+
+  constructor(
+    message: string,
+    options: {
+      requestId?: string;
+      correlationId?: string;
+      body?: unknown;
+      retryAfter?: number;
+      rateLimit?: RateLimitInfo;
+    },
+  ) {
+    super(message, { ...options, status: 429 });
+    this.name = 'FacilPayRateLimitError';
+    this.retryAfter = options.retryAfter;
+    this.rateLimit = options.rateLimit;
+  }
+}
 

@@ -1,4 +1,4 @@
-import type { HttpClient } from '../core/http';
+import type { HttpClient, ResponsePromise } from '../core/http';
 import { paginate, type PageEnvelope, type PagePromise } from '../core/pagination';
 import type { PaginationParams } from '../types';
 
@@ -89,7 +89,7 @@ export class DisputesResource {
    * const dispute = await facilpay.disputes.create('pay_123', { reason: 'fraudulent' });
    * ```
    */
-  create(paymentId: string, params: CreateDisputeDto): Promise<Dispute> {
+  create(paymentId: string, params: CreateDisputeDto): ResponsePromise<Dispute> {
     return this.client.post<Dispute>(
       `/v1/payments/${encodeURIComponent(paymentId)}/dispute`,
       params,
@@ -140,7 +140,7 @@ export class DisputesResource {
    * const dispute = await facilpay.disputes.retrieve('dsp_123');
    * ```
    */
-  retrieve(id: string): Promise<Dispute> {
+  retrieve(id: string): ResponsePromise<Dispute> {
     return this.client.get<Dispute>(`/v1/disputes/${encodeURIComponent(id)}`);
   }
 
@@ -160,7 +160,7 @@ export class DisputesResource {
    * await facilpay.disputes.update('dsp_123', { evidence: { trackingNumber: '1Z999' } });
    * ```
    */
-  update(id: string, params: UpdateDisputeDto): Promise<Dispute> {
+  update(id: string, params: UpdateDisputeDto): ResponsePromise<Dispute> {
     return this.client.patch<Dispute>(`/v1/disputes/${encodeURIComponent(id)}`, params);
   }
 
@@ -190,7 +190,7 @@ export class DisputesResource {
     id: string,
     file: Blob | FormData,
     options: UploadDisputeEvidenceOptions = {},
-  ): Promise<Dispute> {
+  ): ResponsePromise<Dispute> {
     let form: FormData;
     if (file instanceof FormData) {
       form = file;

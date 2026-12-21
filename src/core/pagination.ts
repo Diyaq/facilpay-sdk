@@ -1,3 +1,6 @@
+import { FacilPayError } from './errors';
+import type { WithResponse } from './http';
+
 /**
  * Auto-pagination helpers for page-based list endpoints.
  *
@@ -34,7 +37,11 @@ export interface ToArrayOptions {
 /**
  * Fetches a single page given a 1-based page number.
  */
-export type PageFetcher<T> = (page: number) => Promise<PageEnvelope<T>>;
+export type PageFetcher<T> = (
+  page: number,
+) => Promise<PageEnvelope<T>> & {
+  withResponse?: () => Promise<WithResponse<PageEnvelope<T>>>;
+};
 
 function buildPage<T>(envelope: PageEnvelope<T>, fetchPage: PageFetcher<T>): Page<T> {
   const { data, total, page, limit } = envelope;
@@ -56,13 +63,24 @@ function buildPage<T>(envelope: PageEnvelope<T>, fetchPage: PageFetcher<T>): Pag
 }
 
 function createPagePromise<T>(fetchPage: PageFetcher<T>, page: number): PagePromise<T> {
-  const firstPage = fetchPage(page).then((envelope) => buildPage(envelope, fetchPage));
+  const firstRequest = fetchPage(page);
+  const firstPage = firstRequest.then((envelope) => buildPage(envelope, fetchPage));
 
   const promise = firstPage as PagePromise<T>;
 
   promise.then = firstPage.then.bind(firstPage);
   promise.catch = firstPage.catch.bind(firstPage);
   promise.finally = firstPage.finally.bind(firstPage);
+  promise.withResponse = (): Promise<WithResponse<Page<T>, PageEnvelope<T>>> => {
+    if (!firstRequest.withResponse) {
+      return Promise.reject(
+        new FacilPayError('Response metadata is unavailable for this page fetcher.'),
+      );
+    }
+    return firstRequest.withResponse().then(({ response }) =>
+      firstPage.then((data) => ({ data, response })),
+    );
+  };
 
   promise[Symbol.asyncIterator] = async function* (): AsyncGenerator<T, void, void> {
     let current: Page<T> | null = await firstPage;
@@ -98,6 +116,8 @@ function createPagePromise<T>(fetchPage: PageFetcher<T>, page: number): PageProm
  * across every page with `for await`.
  */
 export interface PagePromise<T> extends Promise<Page<T>>, AsyncIterable<T> {
+  /** Resolves to the first page and its original HTTP response metadata. */
+  withResponse(): Promise<WithResponse<Page<T>, PageEnvelope<T>>>;
   /**
    * Collects items across all pages, stopping at the required `limit` cap.
    */

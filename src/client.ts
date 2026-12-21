@@ -1,4 +1,12 @@
-import { HttpClient, type HttpClientOptions } from './core/http';
+import {
+  HttpClient,
+  type HttpClientOptions,
+  type OnResponse,
+  type RequestOptions,
+  type ResponsePromise,
+  type RetryOptions,
+  validateRetryOptions,
+} from './core/http';
 import { FacilPayError } from './core/errors';
 import { ApiKeysResource } from './resources/api-keys';
 import { CurrenciesResource } from './resources/currencies';
@@ -30,6 +38,8 @@ export interface FacilPayOptions extends HttpClientOptions {
 export interface FacilPayOverrideOptions {
   timeout?: number;
   maxRetries?: number;
+  retry?: RetryOptions;
+  onResponse?: OnResponse;
   apiKey?: string;
   headers?: Record<string, string>;
 }
@@ -66,7 +76,7 @@ function detectEnvironment(apiKey: string): FacilPayEnvironment {
 }
 
 function validateOptions(options: FacilPayOptions): void {
-  const { timeout, maxRetries, baseUrl } = options;
+  const { timeout, baseUrl } = options;
 
   if (timeout !== undefined) {
     if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
@@ -76,13 +86,7 @@ function validateOptions(options: FacilPayOptions): void {
     }
   }
 
-  if (maxRetries !== undefined) {
-    if (typeof maxRetries !== 'number' || !Number.isInteger(maxRetries) || maxRetries < 0) {
-      throw new FacilPayError(
-        `Invalid \`maxRetries\` option: expected a non-negative integer, received ${String(maxRetries)}.`,
-      );
-    }
-  }
+  validateRetryOptions(options.maxRetries, options.retry);
 
   if (baseUrl !== undefined) {
     let protocol: string | undefined;
@@ -183,8 +187,20 @@ export class FacilPay {
     if (overrides.timeout !== undefined) {
       nextOptions.timeout = overrides.timeout;
     }
+    if (overrides.retry !== undefined) {
+      nextOptions.retry = { ...this.#options.retry, ...overrides.retry };
+    }
+    if (overrides.onResponse !== undefined) {
+      nextOptions.onResponse = overrides.onResponse;
+    }
     if (overrides.maxRetries !== undefined) {
       nextOptions.maxRetries = overrides.maxRetries;
+      if (
+        overrides.retry?.maxRetries === undefined &&
+        nextOptions.retry?.maxRetries !== undefined
+      ) {
+        nextOptions.retry = { ...nextOptions.retry, maxRetries: overrides.maxRetries };
+      }
     }
     if (overrides.apiKey !== undefined) {
       nextOptions.apiKey = overrides.apiKey;
@@ -209,8 +225,8 @@ export class FacilPay {
     );
   }
 
-  async request<T>(options: Parameters<HttpClient['request']>[0]): Promise<T> {
-    return (await this.http.request<T>(options)).data;
+  request<T>(options: RequestOptions): ResponsePromise<T> {
+    return this.http.requestData<T>(options);
   }
 
   toString(): string {

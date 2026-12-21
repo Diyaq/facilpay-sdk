@@ -1,28 +1,38 @@
-import type { HttpClient } from '../core/http';
+import {
+  mapResponsePromise,
+  responsePromiseFrom,
+  type HttpClient,
+  type ResponsePromise,
+} from '../core/http';
 import { paginate, type PagePromise } from '../core/pagination';
 import { FacilPayError } from '../errors';
+import type { StringMetadata } from '../types';
 import type { ResourceRequestOptions } from './request-options';
 
 export type RecurringInterval = 'daily' | 'weekly' | 'monthly' | 'yearly';
 
 export type RecurringPaymentStatus = 'active' | 'paused' | 'cancelled' | 'completed';
 
-export interface CreateRecurringPaymentDto {
+export interface CreateRecurringPaymentDto<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   customerId: string;
   amount: number;
   currency: string;
   interval: RecurringInterval;
   intervalCount?: number;
   description?: string;
-  metadata?: Record<string, string>;
+  metadata?: TMeta;
   startDate?: string;
   trialDays?: number;
 }
 
-export interface UpdateRecurringPaymentDto {
+export interface UpdateRecurringPaymentDto<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   amount?: number;
   description?: string;
-  metadata?: Record<string, string>;
+  metadata?: TMeta;
 }
 
 export interface ListRecurringPaymentsParams {
@@ -32,7 +42,7 @@ export interface ListRecurringPaymentsParams {
   offset?: number;
 }
 
-export interface RecurringPayment {
+export interface RecurringPayment<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
   id: string;
   customerId: string;
   amount: number;
@@ -41,15 +51,17 @@ export interface RecurringPayment {
   intervalCount: number;
   status: RecurringPaymentStatus;
   description?: string;
-  metadata?: Record<string, string>;
+  metadata?: TMeta;
   startDate?: string;
   trialDays?: number;
   createdAt: string;
   updatedAt: string;
 }
 
-export interface ListRecurringPaymentsResponse {
-  data: RecurringPayment[];
+export interface ListRecurringPaymentsResponse<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
+  data: RecurringPayment<TMeta>[];
   total: number;
   limit: number;
   offset: number;
@@ -101,8 +113,11 @@ export class RecurringPaymentsResource {
    * });
    * ```
    */
-  create(params: CreateRecurringPaymentDto, options?: ResourceRequestOptions): Promise<RecurringPayment> {
-    return this.client.request<RecurringPayment>({
+  create<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    params: CreateRecurringPaymentDto<TMeta>,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<RecurringPayment<TMeta>> {
+    return this.client.requestData<RecurringPayment<TMeta>>({
       method: 'POST',
       path: '/v1/recurring-payments',
       body: params,
@@ -129,17 +144,20 @@ export class RecurringPaymentsResource {
    * }
    * ```
    */
-  list(params?: ListRecurringPaymentsParams): PagePromise<RecurringPayment> {
+  list<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    params?: ListRecurringPaymentsParams,
+  ): PagePromise<RecurringPayment<TMeta>> {
     const limit = params?.limit ?? 20;
     // The API is offset-based; translate the 1-based page into an offset and
     // adapt the envelope to the page shape consumed by `paginate`.
-    return paginate<RecurringPayment>(async (page) => {
-      const response = await this.client.get<ListRecurringPaymentsResponse>(
-        '/v1/recurring-payments',
-        { params: { ...params, limit, offset: (page - 1) * limit } },
-      );
-      return { data: response.data, total: response.total, page, limit };
-    });
+    return paginate<RecurringPayment<TMeta>>((page) =>
+      mapResponsePromise(
+        this.client.get<ListRecurringPaymentsResponse<TMeta>>('/v1/recurring-payments', {
+          params: { ...params, limit, offset: (page - 1) * limit },
+        }),
+        (response) => ({ data: response.data, total: response.total, page, limit }),
+      ),
+    );
   }
 
   /**
@@ -158,8 +176,11 @@ export class RecurringPaymentsResource {
    * const subscription = await facilpay.recurringPayments.retrieve('rp_123');
    * ```
    */
-  retrieve(id: string, options?: ResourceRequestOptions): Promise<RecurringPayment> {
-    return this.client.request<RecurringPayment>({
+  retrieve<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<RecurringPayment<TMeta>> {
+    return this.client.requestData<RecurringPayment<TMeta>>({
       method: 'GET',
       path: `/v1/recurring-payments/${id}`,
       ...options,
@@ -183,12 +204,12 @@ export class RecurringPaymentsResource {
    * await facilpay.recurringPayments.update('rp_123', { amount: 12.99 });
    * ```
    */
-  update(
+  update<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
     id: string,
-    params: UpdateRecurringPaymentDto,
+    params: UpdateRecurringPaymentDto<TMeta>,
     options?: ResourceRequestOptions,
-  ): Promise<RecurringPayment> {
-    return this.client.request<RecurringPayment>({
+  ): ResponsePromise<RecurringPayment<TMeta>> {
+    return this.client.requestData<RecurringPayment<TMeta>>({
       method: 'PATCH',
       path: `/v1/recurring-payments/${id}`,
       body: params,
@@ -213,8 +234,11 @@ export class RecurringPaymentsResource {
    * await facilpay.recurringPayments.pause('rp_123');
    * ```
    */
-  pause(id: string, options?: ResourceRequestOptions): Promise<RecurringPayment> {
-    return this.transition(id, 'pause', options);
+  pause<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<RecurringPayment<TMeta>> {
+    return this.transition<TMeta>(id, 'pause', options);
   }
 
   /**
@@ -234,8 +258,11 @@ export class RecurringPaymentsResource {
    * await facilpay.recurringPayments.resume('rp_123');
    * ```
    */
-  resume(id: string, options?: ResourceRequestOptions): Promise<RecurringPayment> {
-    return this.transition(id, 'resume', options);
+  resume<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<RecurringPayment<TMeta>> {
+    return this.transition<TMeta>(id, 'resume', options);
   }
 
   /**
@@ -255,19 +282,26 @@ export class RecurringPaymentsResource {
    * await facilpay.recurringPayments.cancel('rp_123');
    * ```
    */
-  cancel(id: string, options?: ResourceRequestOptions): Promise<RecurringPayment> {
-    return this.transition(id, 'cancel', options);
+  cancel<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<RecurringPayment<TMeta>> {
+    return this.transition<TMeta>(id, 'cancel', options);
   }
 
-  private async transition(
+  private transition<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
     id: string,
     action: 'pause' | 'resume' | 'cancel',
     options?: ResourceRequestOptions,
-  ): Promise<RecurringPayment> {
-    try {
-      return await this.client.post<RecurringPayment>(`/v1/recurring-payments/${id}/${action}`);
-    } catch (error) {
-      return mapStateTransitionError(action, error);
-    }
+  ): ResponsePromise<RecurringPayment<TMeta>> {
+    const request = this.client.post<RecurringPayment<TMeta>>(
+      `/v1/recurring-payments/${id}/${action}`,
+      undefined,
+      options,
+    );
+    const data = request.catch((error) => mapStateTransitionError(action, error));
+    return responsePromiseFrom(data, () =>
+      request.withResponse().then(({ response }) => response),
+    );
   }
 }

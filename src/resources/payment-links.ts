@@ -1,11 +1,14 @@
-import type { HttpClient } from '../client';
-import { PagePromise } from '../pagination';
+import type { HttpClient } from '../core/http';
+import type { ResponsePromise } from '../core/http';
+import { paginate, type PagePromise } from '../core/pagination';
+import type { StringMetadata } from '../types';
+import type { ResourceRequestOptions } from './request-options';
 
 export type PaymentLinkSortBy = 'createdAt' | 'amount' | 'views' | 'completions' | 'updatedAt';
 
 export type SortOrder = 'asc' | 'desc';
 
-export interface PaymentLink {
+export interface PaymentLink<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
   id: string;
   token: string;
   amount: number;
@@ -19,15 +22,19 @@ export interface PaymentLink {
   url?: string;
   /** Current state of the payment link. */
   status?: string;
+  metadata?: TMeta;
   createdAt: string;
   updatedAt: string;
 }
 
-export interface CreatePaymentLinkParams {
+export interface CreatePaymentLinkParams<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   amount: number;
   currency: string;
   description?: string;
   expiresAt?: Date | string;
+  metadata?: TMeta;
 }
 
 export interface ListPaymentLinksParams {
@@ -37,19 +44,24 @@ export interface ListPaymentLinksParams {
   sortOrder?: SortOrder;
 }
 
-export interface UpdatePaymentLinkParams {
+export interface UpdatePaymentLinkParams<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   amount?: number;
   currency?: string;
   description?: string;
   expiresAt?: Date | string;
+  metadata?: TMeta;
 }
 
 export interface RedeemPaymentLinkParams {
   [key: string]: unknown;
 }
 
-export interface ListPaymentLinksResponse {
-  data: PaymentLink[];
+export interface ListPaymentLinksResponse<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
+  data: PaymentLink<TMeta>[];
   page: number;
   limit: number;
   total: number;
@@ -70,7 +82,7 @@ function serializeExpiresAt(value: Date | string | undefined): string | undefine
 export class PaymentLinksResource {
   constructor(
     private readonly http: HttpClient,
-    private readonly checkoutBaseUrl: string = "",
+    private readonly checkoutBaseUrl: string = '',
   ) {}
 
   /**
@@ -92,11 +104,18 @@ export class PaymentLinksResource {
    * });
    * ```
    */
-  create(params: CreatePaymentLinkParams): Promise<PaymentLink> {
-    return this.http.post<PaymentLink>('/v1/payment-links', {
-      ...params,
-      expiresAt: serializeExpiresAt(params.expiresAt),
-    }, options);
+  create<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    params: CreatePaymentLinkParams<TMeta>,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<PaymentLink<TMeta>> {
+    return this.http.post<PaymentLink<TMeta>>(
+      '/v1/payment-links',
+      {
+        ...params,
+        expiresAt: serializeExpiresAt(params.expiresAt),
+      },
+      options,
+    );
   }
 
   /**
@@ -119,9 +138,12 @@ export class PaymentLinksResource {
    * const all = await facilpay.paymentLinks.list().toArray();
    * ```
    */
-  list(params: ListPaymentLinksParams = {}): PagePromise<PaymentLink> {
-    return new PagePromise<PaymentLink>((page) =>
-      this.http.get<ListPaymentLinksResponse>('/v1/payment-links', {
+  list<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    params: ListPaymentLinksParams = {},
+    options?: ResourceRequestOptions,
+  ): PagePromise<PaymentLink<TMeta>> {
+    return paginate<PaymentLink<TMeta>>((page) =>
+      this.http.get<ListPaymentLinksResponse<TMeta>>('/v1/payment-links', {
         query: { ...params, page },
         ...options,
       }),
@@ -144,8 +166,11 @@ export class PaymentLinksResource {
    * const link = await facilpay.paymentLinks.retrieve('plk_tok_123');
    * ```
    */
-  retrieve(token: string, options?: ResourceRequestOptions): Promise<PaymentLink> {
-    return this.http.request<PaymentLink>({
+  retrieve<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    token: string,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<PaymentLink<TMeta>> {
+    return this.http.requestData<PaymentLink<TMeta>>({
       method: 'GET',
       path: `/v1/payment-links/${token}`,
       ...options,
@@ -169,12 +194,12 @@ export class PaymentLinksResource {
    * await facilpay.paymentLinks.update('plk_123', { description: 'Spring sale' });
    * ```
    */
-  update(
+  update<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
     id: string,
-    params: UpdatePaymentLinkParams,
+    params: UpdatePaymentLinkParams<TMeta>,
     options?: ResourceRequestOptions,
-  ): Promise<PaymentLink> {
-    return this.http.request<PaymentLink>({
+  ): ResponsePromise<PaymentLink<TMeta>> {
+    return this.http.requestData<PaymentLink<TMeta>>({
       method: 'PATCH',
       path: `/v1/payment-links/${id}`,
       body: {
@@ -201,8 +226,11 @@ export class PaymentLinksResource {
    * await facilpay.paymentLinks.deactivate('plk_123');
    * ```
    */
-  deactivate(id: string, options?: ResourceRequestOptions): Promise<PaymentLink> {
-    return this.http.request<PaymentLink>({
+  deactivate<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: ResourceRequestOptions,
+  ): ResponsePromise<PaymentLink<TMeta>> {
+    return this.http.requestData<PaymentLink<TMeta>>({
       method: 'DELETE',
       path: `/v1/payment-links/${id}`,
       ...options,
@@ -226,12 +254,12 @@ export class PaymentLinksResource {
    * await facilpay.paymentLinks.redeem('plk_tok_123', { payerEmail: 'buyer@example.com' });
    * ```
    */
-  redeem(
+  redeem<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
     token: string,
     params: RedeemPaymentLinkParams = {},
     options?: ResourceRequestOptions,
-  ): Promise<PaymentLink> {
-    return this.http.request<PaymentLink>({
+  ): ResponsePromise<PaymentLink<TMeta>> {
+    return this.http.requestData<PaymentLink<TMeta>>({
       method: 'POST',
       path: `/v1/payment-links/${token}/redeem`,
       body: params,
@@ -255,8 +283,8 @@ export class PaymentLinksResource {
    * const { url } = await facilpay.paymentLinks.getQrCode('plk_tok_123');
    * ```
    */
-  getQrCode(token: string, options?: ResourceRequestOptions): Promise<QrCodeResponse> {
-    return this.http.request<QrCodeResponse>({
+  getQrCode(token: string, options?: ResourceRequestOptions): ResponsePromise<QrCodeResponse> {
+    return this.http.requestData<QrCodeResponse>({
       method: 'GET',
       path: `/v1/payment-links/${token}/qr`,
       ...options,

@@ -1,8 +1,11 @@
 import { expectTypeOf } from 'expect-type';
-import type { FacilPayEvent, WebhookEventType } from './events';
+import type { FacilPayEvent, PaymentCompletedEvent, WebhookEventType } from './events';
 import { isEventType } from './events';
 
 declare const event: FacilPayEvent;
+interface CustomMetadata {
+  orderId: string;
+}
 
 // Narrowing via switch works without casts.
 switch (event.type) {
@@ -26,6 +29,14 @@ switch (event.type) {
 // Type guard narrows the union.
 if (isEventType(event, 'refund.issued')) {
   expectTypeOf(event.data.paymentId).toEqualTypeOf<string>();
+}
+
+declare const paymentEvent: PaymentCompletedEvent<CustomMetadata>;
+expectTypeOf(paymentEvent.data.metadata).toEqualTypeOf<CustomMetadata | undefined>();
+
+declare const customEvent: FacilPayEvent<CustomMetadata>;
+if (isEventType(customEvent, 'payment.completed')) {
+  expectTypeOf(customEvent.data.metadata).toEqualTypeOf<CustomMetadata | undefined>();
 }
 
 // WebhookEventType is the union of all supported literals.
