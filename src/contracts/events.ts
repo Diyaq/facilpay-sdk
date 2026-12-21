@@ -1,48 +1,51 @@
-import type { rpc } from '@stellar/stellar-sdk';
+import { nativeToScVal, scValToNative, xdr } from '@stellar/stellar-sdk';
+import type { SorobanRpc } from '@stellar/stellar-sdk';
 
-/**
- * Minimal Soroban RPC surface needed to poll contract events.
- * Kept structural so callers can pass a real `rpc.Server` or a mock.
- */
-export interface SorobanEventsRpc {
-  getEvents(request: rpc.Server.GetEventsRequest): Promise<rpc.Api.GetEventsResponse>;
-}
-
+/** Options for subscribing to contract events. */
 export interface ContractEventOptions {
-  /** Ledger to start scanning from when no cursor is supplied. */
-  startLedger?: number;
-  /** Topic filters forwarded to `getEvents` (e.g. `[['transfer']]`). */
-  topics?: string[][];
-  /** Optional contract id filter; defaults to the bound contract. */
-  contractId?: string;
-  /** Abort the subscription. */
+  /** Ledger to start streaming from (inclusive). */
+  startLedger: number;
+  /** Optional topic filter (e.g. `['payment', 'created']`). */
+  topics?: string[];
+  /** Optional abort signal to stop the iterator. */
   signal?: AbortSignal;
-  /** Base delay (ms) between polls. Defaults to 1000. */
+  /** Base backoff in ms between polls (defaults to 1000). */
   pollIntervalMs?: number;
-  /** Maximum backoff delay (ms) after errors. Defaults to 30000. */
-  maxBackoffMs?: number;
+  /** Maximum backoff in ms (defaults to 30000). */
+  maxPollIntervalMs?: number;
 }
+
+/** Back-compat alias. */
+export type ContractEventsOptions = ContractEventOptions;
 
 /** A decoded, typed contract event. */
 export interface ContractEvent<T = unknown> {
+  /** Event id, usable as a pagination cursor. */
   id: string;
-  type: string;
+  /** Ledger the event was emitted in. */
   ledger: number;
-  ledgerClosedAt: string;
+  /** Contract that emitted the event. */
   contractId: string;
+  /** Event topics, decoded to native values. */
   topics: unknown[];
+  /** Event payload, decoded to a native value. */
   value: T;
-  txHash: string;
-  pagingToken: string;
+  /** Whether the transaction that emitted the event succeeded. */
+  inSuccessfulContractCall: boolean;
 }
 
-const DEFAULT_POLL_INTERVAL_MS = 1000;
-const DEFAULT_MAX_BACKOFF_MS = 30000;
+interface EventsServer {
+  getEvents(request: any): Promise<any>;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(createAbortError());
+      reject(new DOMException('Aborted', 'AbortError'));
       return;
     }
     const timer = setTimeout(() => {
@@ -51,94 +54,86 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(createAbortError());
+      reject(new DOMException('Aborted', 'AbortError'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
-function createAbortError(): Error {
-  const err = new Error('Contract event subscription aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function decodeEvent(raw: rpc.Api.EventResponse): ContractEvent {
+function decodeEvent(raw: SorobanRpc.Api.EventResponse): ContractEvent {
   return {
     id: raw.id,
-    type: raw.type,
     ledger: raw.ledger,
-    ledgerClosedAt: raw.ledgerClosedAt,
     contractId: raw.contractId ?? '',
-    topics: raw.topic ?? [],
-    value: raw.value as unknown,
-    txHash: raw.txHash,
-    pagingToken: raw.pagingToken,
+    topics: (raw.topic ?? []).map((t: xdr.ScVal) => scValToNative(t)),
+    value: raw.value ? scValToNative(raw.value) : undefined,
+    inSuccessfulContractCall: raw.inSuccessfulContractCall,
   };
 }
 
 /**
- * Shared helper: poll Soroban RPC `getEvents` with cursor handling and
- * exponential backoff, yielding decoded events until aborted.
+ * Poll Soroban RPC `getEvents` with cursor handling and exponential backoff,
+ * yielding decoded events until aborted.
  *
- * Usable by the payment, escrow and refund contract bindings.
+ * Shared by the payment, escrow and refund contract bindings.
  */
 export async function* subscribeToContractEvents(
-  server: SorobanEventsRpc,
+  server: EventsServer,
   contractId: string,
-  options: ContractEventOptions = {},
+  options: ContractEventOptions,
 ): AsyncGenerator<ContractEvent, void, unknown> {
-  const {
-    startLedger,
-    topics,
-    signal,
-    pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
-    maxBackoffMs = DEFAULT_MAX_BACKOFF_MS,
-  } = options;
+  const { startLedger, topics, signal } = options;
+  const baseInterval = options.pollIntervalMs ?? 1000;
+  const maxInterval = options.maxPollIntervalMs ?? 30000;
 
   let cursor: string | undefined;
-  let backoff = pollIntervalMs;
+  let backoff = baseInterval;
 
   while (!signal?.aborted) {
-    const request: rpc.Server.GetEventsRequest = {
-      filters: [
-        {
-          type: 'contract',
-          contractIds: [contractId],
-          ...(topics && topics.length > 0 ? { topics } : {}),
-        },
-      ],
-      limit: 100,
-    };
-
-    if (cursor) {
-      request.cursor = cursor;
-    } else if (typeof startLedger === 'number') {
-      request.startLedger = startLedger;
-    }
-
-    let response: rpc.Api.GetEventsResponse;
     try {
-      response = await server.getEvents(request);
-      backoff = pollIntervalMs;
+      const response = await server.getEvents({
+        startLedger: cursor ? undefined : startLedger,
+        cursor,
+        filters: [
+          {
+            type: 'contract',
+            contractIds: [contractId],
+            ...(topics && topics.length > 0
+              ? {
+                  topics: [
+                    topics.map((t) =>
+                      nativeToScVal(t, { type: 'symbol' }).toXDR('base64'),
+                    ),
+                  ],
+                }
+              : {}),
+          },
+        ],
+        limit: 100,
+      });
+
+      backoff = baseInterval;
+
+      for (const event of response.events ?? []) {
+        if (signal?.aborted) return;
+        yield decodeEvent(event as SorobanRpc.Api.EventResponse);
+      }
+
+      if (response.cursor) {
+        cursor = response.cursor;
+      }
+
+      if (signal?.aborted) return;
+      await sleep(baseInterval, signal);
     } catch (err) {
-      if (signal?.aborted) return;
-      await sleep(backoff, signal);
-      backoff = Math.min(backoff * 2, maxBackoffMs);
-      continue;
+      if (signal?.aborted || isAbortError(err)) return;
+      try {
+        await sleep(backoff, signal);
+      } catch (sleepErr) {
+        if (signal?.aborted || isAbortError(sleepErr)) return;
+        throw sleepErr;
+      }
+      backoff = Math.min(backoff * 2, maxInterval);
     }
-
-    for (const raw of response.events ?? []) {
-      if (signal?.aborted) return;
-      cursor = raw.pagingToken;
-      yield decodeEvent(raw);
-    }
-
-    if (response.cursor) {
-      cursor = response.cursor;
-    }
-
-    if (signal?.aborted) return;
-    await sleep(pollIntervalMs, signal);
   }
 }

@@ -13,6 +13,8 @@ import {
 } from '@stellar/stellar-sdk';
 import { FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
 import type { FacilPayNetwork, SubmitResult } from './payment';
+import { subscribeToContractEvents } from './events';
+import type { ContractEvent, ContractEventOptions } from './events';
 
 export interface EscrowContractOptions {
   contractId: string;
@@ -191,6 +193,15 @@ export class EscrowContract {
     const assembled = SorobanRpc.assembleTransaction(tx, prepared).build();
     assembled.sign(signer);
     return this.submit(assembled.toXDR());
+  }
+
+  // --- Events ---
+
+  /**
+   * Subscribes to decoded contract events via Soroban RPC `getEvents`.
+   */
+  events(options: ContractEventOptions): AsyncGenerator<ContractEvent, void, unknown> {
+    return subscribeToContractEvents(this.server, this.contractId, options);
   }
 
   // --- Read-only ---

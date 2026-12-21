@@ -12,6 +12,8 @@ import {
 } from '@stellar/stellar-sdk';
 
 import { FacilPayContractError, type FacilPayNetwork, type SubmitResult } from './payment';
+import { subscribeToContractEvents } from './events';
+import type { ContractEvent, ContractEventOptions } from './events';
 
 /**
  * FacilPay refund contract bindings.
@@ -196,6 +198,15 @@ export class RefundContract {
       nativeToScVal(refundId, { type: 'u64' }),
     ]);
     return decodeRefund(raw);
+  }
+
+  // --- Events ---
+
+  /**
+   * Subscribes to decoded contract events via Soroban RPC `getEvents`.
+   */
+  events(options: ContractEventOptions): AsyncGenerator<ContractEvent, void, unknown> {
+    return subscribeToContractEvents(this.server, this.contractId, options);
   }
 
   // --- Submission ---
