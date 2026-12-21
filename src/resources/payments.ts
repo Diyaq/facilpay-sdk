@@ -1,4 +1,5 @@
 import { FacilPayValidationError } from '../errors';
+import { normalizeDateFilter } from './date-filters';
 import type { HttpClient, RequestOptions } from '../http';
 import type { Payment, Refund } from '../types';
 
@@ -58,8 +59,8 @@ export interface RefundPaymentDto {
 /** Filters accepted by {@link Payments.list}. */
 export interface ListPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   page?: number;
   limit?: number;
   sortBy?: string;
@@ -69,8 +70,8 @@ export interface ListPaymentsParams {
 /** Filters accepted by {@link Payments.export}. */
 export interface ExportPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   merchantId?: string;
 }
 
@@ -218,9 +219,16 @@ export class Payments {
     params?: ListPaymentsParams,
     options?: PaymentsRequestOptions,
   ): Promise<Paginated<Payment>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<Paginated<Payment>>(
       '/v1/payments',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
   }
 
@@ -296,9 +304,16 @@ export class Payments {
     params?: ExportPaymentsParams,
     options?: PaymentsRequestOptions,
   ): Promise<string> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<string>(
       '/v1/payments/export',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
   }
 

@@ -1,5 +1,6 @@
 import { FacilPayValidationError } from '../core/errors';
 import type { BaseRequestOptions, HttpClient } from '../core/http';
+import { normalizeDateFilter } from './date-filters';
 
 /** A single Stellar balance entry. */
 export interface StellarBalance {
@@ -40,9 +41,9 @@ export interface ListStellarTransactionsParams {
   /** Filter by asset code. */
   assetCode?: string;
   /** ISO 8601 lower bound. */
-  from?: string;
+  from?: string | Date;
   /** ISO 8601 upper bound. */
-  to?: string;
+  to?: string | Date;
   page?: number;
   limit?: number;
 }
@@ -233,9 +234,16 @@ export class Stellar {
     params?: ListStellarTransactionsParams,
     options?: StellarRequestOptions,
   ): Promise<StellarTransaction[]> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<StellarTransaction[]>('/v1/stellar/transactions', {
       ...withTestMode(options),
-      params,
+      params: normalized,
     });
   }
 
