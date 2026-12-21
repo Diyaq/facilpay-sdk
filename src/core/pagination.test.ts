@@ -64,6 +64,29 @@ describe('paginate', () => {
   });
 });
 
+  it('starts from a requested page and continues from there', async () => {
+    const seen: string[] = [];
+    for await (const widget of paginate<Widget>(fetchWidgets, 2)) {
+      seen.push(widget.id);
+    }
+    expect(seen).toEqual(['w_3', 'w_4', 'w_5']);
+  });
+
+  it('awaits the requested starting page', async () => {
+    const page = await paginate<Widget>(fetchWidgets, 2);
+    expect(page.data.map((w) => w.id)).toEqual(['w_3', 'w_4']);
+    expect(page.page).toBe(2);
+  });
+
+  it('throws for a non-integer starting page', () => {
+    expect(() => paginate<Widget>(fetchWidgets, 1.5)).toThrow('Page must be a positive integer (>= 1).');
+  });
+
+  it('throws for a starting page below 1', () => {
+    expect(() => paginate<Widget>(fetchWidgets, 0)).toThrow('Page must be a positive integer (>= 1).');
+  });
+});
+
 describe('HttpClient.getPage', () => {
   it('iterates every page of a list endpoint', async () => {
     const httpClient = new HttpClient({ baseUrl: 'https://api.test' });
@@ -72,5 +95,14 @@ describe('HttpClient.getPage', () => {
       seen.push(widget.id);
     }
     expect(seen).toEqual(['w_1', 'w_2', 'w_3', 'w_4', 'w_5']);
+  });
+
+  it('passes the caller page through as the starting page', async () => {
+    const httpClient = new HttpClient({ baseUrl: 'https://api.test' });
+    const seen: string[] = [];
+    for await (const widget of httpClient.getPage<Widget>('/v1/widgets', { page: 2, limit: 2 })) {
+      seen.push(widget.id);
+    }
+    expect(seen).toEqual(['w_3', 'w_4', 'w_5']);
   });
 });

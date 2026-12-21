@@ -117,11 +117,16 @@ export class DisputesResource {
    * ```
    */
   list(params?: ListDisputesParams): PagePromise<Dispute> {
-    const limit = (params as { limit?: number } | undefined)?.limit ?? 20;
-    return paginate<Dispute>((page) =>
-      this.client.get<PageEnvelope<Dispute>>('/v1/disputes', {
-        params: { ...params, page, limit },
-      }),
+    const { page: startPage, limit = 20, ...query } = (params ?? {}) as ListDisputesParams & {
+      page?: number;
+      limit?: number;
+    };
+    return paginate<Dispute>(
+      (page) =>
+        this.client.get<PageEnvelope<Dispute>>('/v1/disputes', {
+          params: { ...query, page, limit },
+        }),
+      startPage ?? 1,
     );
   }
 

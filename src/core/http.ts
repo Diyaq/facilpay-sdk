@@ -628,17 +628,18 @@ export class HttpClient {
       params?: object;
     } = {},
   ): PagePromise<T> {
-    const { page: _initialPage, limit = 20, ...restParams } = (params ?? {}) as {
+    const { page: startPage, limit = 20, ...restParams } = (params ?? {}) as {
       page?: number;
       limit?: number;
     } & Record<string, unknown>;
-    void _initialPage;
     const base = this.unwrapOptions(options);
-    return paginate<T>((page) =>
-      this.get<PageEnvelope<T>>(path, {
-        ...base,
-        query: { ...base.query, ...(restParams as QueryParams), page, limit },
-      }),
+    return paginate<T>(
+      (page) =>
+        this.get<PageEnvelope<T>>(path, {
+          ...base,
+          query: { ...base.query, ...(restParams as QueryParams), page, limit },
+        }),
+      startPage ?? 1,
     );
   }
 }

@@ -89,10 +89,16 @@ export class SettlementsResource {
    * ```
    */
   list(params?: ListSettlementsParams): PagePromise<Settlement> {
-    return paginate<Settlement>((page) =>
-      this.client.get<PageEnvelope<Settlement>>('/v1/settlements', {
-        params: { ...params, page, limit: params?.limit ?? 20 },
-      }),
+    const { page: startPage, limit = 20, ...query } = (params ?? {}) as ListSettlementsParams & {
+      page?: number;
+      limit?: number;
+    };
+    return paginate<Settlement>(
+      (page) =>
+        this.client.get<PageEnvelope<Settlement>>('/v1/settlements', {
+          params: { ...query, page, limit },
+        }),
+      startPage ?? 1,
     );
   }
 
