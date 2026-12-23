@@ -185,7 +185,7 @@ export class RefundContract {
   }
 
   private toError(raw: string): FacilPayContractError {
-    const match = /Error\((?:Contract, )?(\d+)\)/.exec(raw);
+    const match = /Error\((?:Contract, )?#?(\d+)\)/.exec(raw);
     const code = match ? Number(match[1]) : undefined;
     return new FacilPayContractError(raw, code);
   }
