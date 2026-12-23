@@ -87,8 +87,8 @@ The SDK wraps all of this in one typed client, so you don't have to write HTTP c
 - **Automatic retries with exponential backoff** for network errors, timeouts, `408`, `429` and `5xx` responses (configurable with `maxRetries`).
 - **Auto-pagination**: list methods such as `paymentLinks.list()` can be iterated with `for await` across every page.
 - **Webhook signature verification** (HMAC-SHA256, constant-time comparison) plus typed event payloads.
-- **Typed errors** (`FacilPayAPIError`, `FacilPayValidationError`, `FacilPayConnectionError`, …), with the request ID on API errors.
-- **Soroban contract bindings** for the `payment`, `escrow` and `refund` contracts, for apps that talk to the chain directly.
+- **Typed errors** (`FacilPayAuthenticationError`, `FacilPayRateLimitError`, …) carrying the request ID.
+- **Soroban contract bindings** for the `payment`, `escrow`, `refund` and `admin` contracts, including per-merchant volume limits, for apps that talk to the chain directly.
 - **Runs anywhere**: Node.js 18+, Bun, Deno, edge runtimes and the browser (publishable-key features only). Uses native `fetch`.
 - **Tree-shakeable ESM + CJS builds** with bundled type declarations.
 
@@ -168,7 +168,9 @@ const facilpay = new FacilPay({
 | `maxRetries` | `number`                 | `2`                       | Automatic retries for failed requests           |
 | `fetch`      | `typeof fetch`           | `globalThis.fetch`        | Custom fetch implementation                     |
 | `headers`    | `Record<string, string>` | `{}`                      | Extra headers sent with every request           |
-| `logger`     | `Logger`                 | `undefined`               | Receives request/response debug logs            |
+| `logger`     | `Logger`                | `undefined`               | Receives request/response debug logs            |
+| `retry`      | `RetryOptions`          | default policy            | Retry count, backoff delays and retry predicate |
+| `maxRetries` | `number`                | `2`                       | Shorthand for `retry.maxRetries`                |
 
 See [docs/configuration.md](docs/configuration.md) for the full reference, including environment variables, custom `fetch` for proxies and edge runtimes.
 
@@ -200,7 +202,39 @@ const cancelled = await facilpay.payments.cancel(payment.id);
 const qr = await facilpay.payments.getQrCode(payment.id);
 ```
 
-A payment's `status` is one of `PENDING`, `COMPLETED`, `PARTIALLY_COMPLETED`, `FAILED`, `CANCELLED`, `EXPIRED`, `REFUNDED` or `PARTIALLY_REFUNDED`.
+Pass your metadata shape as a type argument to get strongly typed metadata back:
+
+```ts
+type OrderMetadata = { orderId: string; source: string };
+
+const payment = await facilpay.payments.create<OrderMetadata>({
+  amount: 49.99,
+  currency: 'USD',
+  metadata: { orderId: 'order_12345', source: 'store' },
+});
+
+payment.metadata?.orderId; // string | undefined
+```
+
+The same metadata generic is available on payment links, recurring payments,
+and their webhook event types. Metadata defaults to `Record<string, string>`.
+
+> [!NOTE]
+> `payments.list` and `payments.retrieve` are **planned** and not yet exported by the SDK — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71). The `payments.create` and `payments.getQrCode` calls above reflect the current surface.
+
+### Amount Helpers
+
+Use decimal strings for exact conversions; USDC and XLM use 7 decimal places,
+while other currency codes use 2. Extra fractional digits round half away from
+zero.
+
+```ts
+import { formatAmount, fromMinorUnits, toMinorUnits } from '@facilpay/sdk';
+
+const minor = toMinorUnits('0.1', 'USD') + toMinorUnits('0.2', 'USD'); // 30n
+const decimal = fromMinorUnits(minor, 'USD'); // '0.30'
+const formatted = formatAmount(decimal, 'USD', 'en-US'); // '$0.30'
+```
 
 ### Payment Links
 
@@ -346,7 +380,37 @@ try {
 }
 ```
 
-See [docs/errors.md](docs/errors.md) for the full error hierarchy and status mapping.
+## Response Metadata
+
+Use `.withResponse()` to read the HTTP response alongside the usual response
+body. `rateLimit` contains the numeric `X-RateLimit-*` headers when provided.
+
+```ts
+const { data: payment, response } = await facilpay.payments
+  .create({ amount: 49.99, currency: 'USD' })
+  .withResponse();
+
+console.log(payment.id, response.rateLimit?.remaining);
+```
+
+The client-level `onResponse` hook observes every HTTP response, including
+429 responses that are retried. It can also be set in per-request options.
+
+```ts
+import { FacilPay } from '@facilpay/sdk';
+
+const client = new FacilPay({
+  apiKey: process.env.FACILPAY_API_KEY,
+  onResponse(response) {
+    if (response.rateLimit) {
+      console.log('Requests remaining:', response.rateLimit.remaining);
+    }
+  },
+});
+```
+
+For a final 429 response, `FacilPayRateLimitError` exposes `retryAfter`
+(seconds, when provided by `Retry-After`) and `rateLimit`.
 
 ## Idempotency & Retries
 
@@ -359,16 +423,29 @@ await facilpay.payments.create(
 );
 ```
 
-Failed requests are retried automatically with exponential backoff and jitter, up to `maxRetries` times (default `2`). Retries cover network errors, timeouts, `408`, `429`, `5xx` and `409` lock-timeout conflicts. `POST`/`PUT`/`PATCH`/`DELETE` requests are only retried when they carry an `Idempotency-Key`.
+Configure retry count and delay bounds with the `retry` option. `maxRetries`
+remains available as a shorthand.
 
 ```ts
-// Client-wide
-const facilpay = new FacilPay({ apiKey: process.env.FACILPAY_API_KEY!, maxRetries: 3 });
+import { FacilPay, FacilPayAPIError } from '@facilpay/sdk';
 
-// Per request
-await facilpay.payments.create(
+const client = new FacilPay({
+  apiKey: process.env.FACILPAY_API_KEY,
+  retry: {
+    maxRetries: 5,
+    baseDelay: 1_000,
+    maxDelay: 30_000,
+  },
+});
+
+await client.payments.create(
   { amount: 49.99, currency: 'USD' },
-  { idempotencyKey: 'order_12345', maxRetries: 0 },
+  {
+    idempotencyKey: 'order_12345',
+    retry: {
+      retryOn: (error) => error instanceof FacilPayAPIError && error.status === 503,
+    },
+  },
 );
 ```
 

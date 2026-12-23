@@ -1,5 +1,7 @@
-import type { HttpClient } from '../core/http';
+import { createResponsePromise, type HttpClient, type ResponsePromise } from '../core/http';
+import type { HttpResponse } from '../core/http';
 import type { ResourceRequestOptions } from './request-options';
+import { normalizeDateFilter } from './date-filters';
 
 /**
  * Scope granted to an API key. Mirrors the scopes accepted by the API.
@@ -47,8 +49,8 @@ export interface UpdateApiKeyParams {
 }
 
 export interface ApiKeyUsageParams {
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   interval?: 'hour' | 'day' | 'month';
 }
 
@@ -72,8 +74,8 @@ export interface ApiKeyUsage {
 export class ApiKeysResource {
   constructor(private readonly client: HttpClient) {}
 
-  private unwrap<T>(promise: Promise<HttpResponse<T>>): Promise<T> {
-    return promise.then((response) => response.data);
+  private unwrap<T>(promise: Promise<HttpResponse<T>>): ResponsePromise<T> {
+    return createResponsePromise(promise);
   }
 
   /**
@@ -98,7 +100,7 @@ export class ApiKeysResource {
    * console.log(apiKey.key); // store it now, it is never shown again
    * ```
    */
-  create(params: CreateApiKeyParams, options?: ResourceRequestOptions): Promise<ApiKey> {
+  create(params: CreateApiKeyParams, options?: ResourceRequestOptions): ResponsePromise<ApiKey> {
     return this.unwrap(this.client.request<ApiKey>({
       method: 'POST',
       path: '/v1/api-keys',
@@ -122,7 +124,7 @@ export class ApiKeysResource {
    * const keys = await facilpay.apiKeys.list();
    * ```
    */
-  list(options?: ResourceRequestOptions): Promise<ApiKey[]> {
+  list(options?: ResourceRequestOptions): ResponsePromise<ApiKey[]> {
     return this.unwrap(this.client.request<ApiKey[]>({
       method: 'GET',
       path: '/v1/api-keys',
@@ -146,7 +148,7 @@ export class ApiKeysResource {
    * const apiKey = await facilpay.apiKeys.retrieve('key_123');
    * ```
    */
-  retrieve(id: string, options?: ResourceRequestOptions): Promise<ApiKey> {
+  retrieve(id: string, options?: ResourceRequestOptions): ResponsePromise<ApiKey> {
     return this.unwrap(this.client.request<ApiKey>({
       method: 'GET',
       path: `/v1/api-keys/${encodeURIComponent(id)}`,
@@ -175,8 +177,8 @@ export class ApiKeysResource {
     id: string,
     params: UpdateApiKeyParams,
     options?: ResourceRequestOptions,
-  ): Promise<ApiKey> {
-    return this.client.request<ApiKey>({
+  ): ResponsePromise<ApiKey> {
+    return this.unwrap(this.client.request<ApiKey>({
       method: 'PATCH',
       path: `/v1/api-keys/${encodeURIComponent(id)}`,
       body: params,
@@ -201,7 +203,7 @@ export class ApiKeysResource {
    * await facilpay.apiKeys.revoke('key_123');
    * ```
    */
-  revoke(id: string, options?: ResourceRequestOptions): Promise<ApiKey> {
+  revoke(id: string, options?: ResourceRequestOptions): ResponsePromise<ApiKey> {
     return this.unwrap(this.client.request<ApiKey>({
       method: 'DELETE',
       path: `/v1/api-keys/${encodeURIComponent(id)}`,
@@ -226,7 +228,7 @@ export class ApiKeysResource {
    * const { key } = await facilpay.apiKeys.rotate('key_123');
    * ```
    */
-  rotate(id: string, options?: ResourceRequestOptions): Promise<ApiKey> {
+  rotate(id: string, options?: ResourceRequestOptions): ResponsePromise<ApiKey> {
     return this.unwrap(this.client.request<ApiKey>({
       method: 'POST',
       path: `/v1/api-keys/${encodeURIComponent(id)}/rotate`,
@@ -257,10 +259,17 @@ export class ApiKeysResource {
     params?: ApiKeyUsageParams,
     options?: ResourceRequestOptions,
   ): Promise<ApiKeyUsage> {
+    const query = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.client.request<ApiKeyUsage>({
       method: 'GET',
       path: `/v1/api-keys/${encodeURIComponent(id)}/usage`,
-      query: params ? { ...params } : undefined,
+      query,
       ...options,
     }));
   }

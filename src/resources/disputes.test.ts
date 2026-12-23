@@ -60,6 +60,24 @@ describe('DisputesResource', () => {
     });
   });
 
+  it('list passes the caller page through as the starting page', async () => {
+    const get = vi.fn().mockResolvedValue({
+      data: [{ id: 'dsp_2' }],
+      total: 1,
+      page: 2,
+      limit: 10,
+    });
+    const resource = new DisputesResource({ get } as unknown as ConstructorParameters<typeof DisputesResource>[0]);
+
+    const page = await resource.list({ page: 2, limit: 10, status: 'OPENED' as const });
+
+    expect(get).toHaveBeenCalledWith('/v1/disputes', {
+      params: { status: 'OPENED', page: 2, limit: 10 },
+    });
+    expect(page.data.map((d) => d.id)).toEqual(['dsp_2']);
+    expect(page.page).toBe(2);
+  });
+
   it('retrieve gets /v1/disputes/:id', async () => {
     client.request.mockResolvedValue({ id: 'dsp_123' });
 

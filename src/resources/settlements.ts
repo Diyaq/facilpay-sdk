@@ -1,7 +1,8 @@
-import type { HttpClient } from '../core/http';
+import type { HttpClient, ResponsePromise } from '../core/http';
 import { paginate, type PageEnvelope, type PagePromise } from '../core/pagination';
 import type { PaginationParams } from '../types';
 import type { ResourceRequestOptions } from './request-options';
+import { normalizeDateFilter } from './date-filters';
 
 /**
  * Status of a settlement batch as returned by the FacilPay API.
@@ -44,9 +45,9 @@ export interface ListSettlementsParams extends PaginationParams {
   /** Filter by settlement status. */
   status?: SettlementStatus;
   /** Start of the date range (inclusive), ISO-8601 date. */
-  from?: string;
+  from?: string | Date;
   /** End of the date range (inclusive), ISO-8601 date. */
-  to?: string;
+  to?: string | Date;
   /** Filter by settlement currency (ISO 4217). */
   currency?: string;
 }
@@ -88,10 +89,18 @@ export class SettlementsResource {
    * }
    * ```
    */
-  list(params?: ListSettlementsParams): PagePromise<Settlement> {
+  list(params?: ListSettlementsParams, options?: ResourceRequestOptions): PagePromise<Settlement> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from, 'date'),
+          to: normalizeDateFilter('to', params.to, 'date'),
+        }
+      : undefined;
     return paginate<Settlement>((page) =>
       this.client.get<PageEnvelope<Settlement>>('/v1/settlements', {
-        params: { ...params, page, limit: params?.limit ?? 20 },
+        ...options,
+        params: { ...normalized, page, limit: params?.limit ?? 20 },
       }),
     );
   }
@@ -113,7 +122,7 @@ export class SettlementsResource {
    * const settlement = await facilpay.settlements.retrieve('stl_123');
    * ```
    */
-  retrieve(id: string, options?: ResourceRequestOptions): Promise<Settlement> {
+  retrieve(id: string, options?: ResourceRequestOptions): ResponsePromise<Settlement> {
     return this.client.get<Settlement>(
       `/v1/settlements/${encodeURIComponent(id)}`,
       options,
