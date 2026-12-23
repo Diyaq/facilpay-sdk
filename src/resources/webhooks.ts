@@ -1,6 +1,7 @@
 import type { HttpClient } from '../core/http';
 import type { PageEnvelope, PagePromise } from '../core/pagination';
 import type { ResourceRequestOptions } from './request-options';
+import { normalizeDateFilter } from './date-filters';
 import {
   constructEvent,
   type ConstructEventOptions,
@@ -94,13 +95,13 @@ export interface ListWebhookDeliveriesParams {
   status?: WebhookDeliveryStatus;
   eventType?: WebhookEvent;
   /** Only include deliveries created at or after this ISO 8601 timestamp. */
-  since?: string;
+  since?: string | Date;
 }
 
 /** Parameters accepted by {@link WebhooksResource.retryFailedDeliveries}. */
 export interface RetryFailedDeliveriesParams {
   /** Only retry failed deliveries created at or after this ISO 8601 timestamp. */
-  since?: string;
+  since?: string | Date;
 }
 
 /** Result of a bulk retry of failed webhook deliveries. */
@@ -220,10 +221,13 @@ export class WebhooksResource {
     params?: ListWebhookDeliveriesParams,
     options?: ResourceRequestOptions,
   ): PagePromise<WebhookDelivery> {
+    const query = params
+      ? { ...params, since: normalizeDateFilter('since', params.since) }
+      : undefined;
     return this.http.request<PageEnvelope<WebhookDelivery>>({
       method: 'GET',
       path: `/v1/webhooks/${id}/deliveries`,
-      query: params,
+      query,
       ...options,
     }) as PagePromise<WebhookDelivery>;
   }
@@ -255,10 +259,13 @@ export class WebhooksResource {
     params?: RetryFailedDeliveriesParams,
     options?: ResourceRequestOptions,
   ): Promise<RetryFailedDeliveriesResult> {
+    const body = params
+      ? { ...params, since: normalizeDateFilter('since', params.since) }
+      : undefined;
     return this.http.request<RetryFailedDeliveriesResult>({
       method: 'POST',
       path: `/v1/webhooks/${id}/deliveries/retry`,
-      body: params,
+      body,
       ...options,
     });
   }

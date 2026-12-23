@@ -129,14 +129,14 @@ export class RecurringPaymentsResource {
    * }
    * ```
    */
-  list(params?: ListRecurringPaymentsParams): PagePromise<RecurringPayment> {
+  list(params?: ListRecurringPaymentsParams, options?: ResourceRequestOptions): PagePromise<RecurringPayment> {
     const limit = params?.limit ?? 20;
     // The API is offset-based; translate the 1-based page into an offset and
     // adapt the envelope to the page shape consumed by `paginate`.
     return paginate<RecurringPayment>(async (page) => {
       const response = await this.client.get<ListRecurringPaymentsResponse>(
         '/v1/recurring-payments',
-        { params: { ...params, limit, offset: (page - 1) * limit } },
+        { ...options, params: { ...params, limit, offset: (page - 1) * limit } },
       );
       return { data: response.data, total: response.total, page, limit };
     });
@@ -265,7 +265,11 @@ export class RecurringPaymentsResource {
     options?: ResourceRequestOptions,
   ): Promise<RecurringPayment> {
     try {
-      return await this.client.post<RecurringPayment>(`/v1/recurring-payments/${id}/${action}`);
+      return await this.client.post<RecurringPayment>(
+        `/v1/recurring-payments/${id}/${action}`,
+        {},
+        options,
+      );
     } catch (error) {
       return mapStateTransitionError(action, error);
     }

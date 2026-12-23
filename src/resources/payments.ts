@@ -1,4 +1,5 @@
 import { FacilPayValidationError } from '../errors';
+import { normalizeDateFilter } from './date-filters';
 import type { HttpClient, RequestOptions } from '../http';
 import type { Payment, Refund } from '../types';
 
@@ -58,8 +59,8 @@ export interface RefundPaymentDto {
 /** Filters accepted by {@link Payments.list}. */
 export interface ListPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   page?: number;
   limit?: number;
   sortBy?: string;
@@ -69,8 +70,8 @@ export interface ListPaymentsParams {
 /** Filters accepted by {@link Payments.export}. */
 export interface ExportPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   merchantId?: string;
 }
 
@@ -218,9 +219,16 @@ export class Payments {
     params?: ListPaymentsParams,
     options?: PaymentsRequestOptions,
   ): Promise<Paginated<Payment>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<Paginated<Payment>>(
       '/v1/payments',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
   }
 
@@ -296,10 +304,52 @@ export class Payments {
     params?: ExportPaymentsParams,
     options?: PaymentsRequestOptions,
   ): Promise<string> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<string>(
       '/v1/payments/export',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
+  }
+
+  /**
+   * Stream a CSV export of payments without buffering the full response.
+   *
+   * The timeout applies until response headers are received; once streaming
+   * begins the timer is cleared so large exports can be consumed. Pass
+   * `options.signal` to cancel the stream at any time.
+   *
+   * `GET /v1/payments/export`
+   *
+   * @param params - Optional status, date range and merchant filters.
+   * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
+   * @returns A readable byte stream of the CSV payload.
+   * @throws {FacilPayAPIError} When the API rejects the request.
+   * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
+   */
+  exportStream(
+    params?: ExportPaymentsParams,
+    options?: PaymentsRequestOptions,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
+    const base = withTestMode(options);
+    return this.http.requestStream({
+      method: 'GET',
+      path: '/v1/payments/export',
+      ...base,
+      query: normalized ? ({ ...normalized } as any) : undefined,
+    });
   }
 
   /**
