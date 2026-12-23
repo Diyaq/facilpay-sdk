@@ -1,6 +1,7 @@
-import type { PagePromise, RequestOptions } from '../types';
+import type { HttpClient, ResponsePromise } from '../core/http';
+import type { PagePromise } from '../core/pagination';
 import type { Refund } from '../types';
-import type { HttpClient } from '../client';
+import type { ResourceRequestOptions } from './request-options';
 
 export interface RefundListParams {
   paymentId?: string;
@@ -14,14 +15,11 @@ export interface RefundListParams {
 export class RefundsResource {
   constructor(private readonly http: HttpClient) {}
 
-  list(params?: RefundListParams, options?: RequestOptions): PagePromise<Refund> {
-    return this.http.get<Refund>('/v1/refunds', {
-      query: params as Record<string, unknown> | undefined,
-      ...options,
-    });
+  list(params?: RefundListParams, options?: ResourceRequestOptions): PagePromise<Refund> {
+    return this.http.getPage<Refund, RefundListParams>('/v1/refunds', params, options);
   }
 
-  retrieve(id: string, options?: RequestOptions): Promise<Refund> {
-    return this.http.getOne<Refund>(`/v1/refunds/${id}`, options);
+  retrieve(id: string, options?: ResourceRequestOptions): ResponsePromise<Refund> {
+    return this.http.get<Refund>(`/v1/refunds/${id}`, options);
   }
 }

@@ -13,6 +13,11 @@ import type { components } from './generated';
 
 type Schemas = components['schemas'];
 
+/** Metadata objects whose values are strings, as required by the API. */
+export type StringMetadata<TMeta extends object = Record<string, string>> = {
+  [Key in keyof TMeta]: string;
+};
+
 /**
  * Payment lifecycle status.
  *
@@ -30,7 +35,12 @@ export type PaymentStatus =
   | 'PARTIALLY_REFUNDED';
 
 /** A payment as returned by the API. */
-export type Payment = Schemas['Payment'];
+export type Payment<TMeta extends StringMetadata<TMeta> = Record<string, string>> = Omit<
+  Schemas['Payment'],
+  'metadata'
+> & {
+  metadata?: TMeta;
+};
 
 /** Payload accepted when creating a payment. */
 export type CreatePayment = Schemas['CreatePaymentDto'];

@@ -34,7 +34,7 @@ export class FacilPayError extends Error {
  */
 export class FacilPayValidationError extends FacilPayError {
   /** Machine-readable failure code, when available. */
-  public readonly code?: string;
+  public override readonly code?: string;
 
   constructor(message: string, options?: { code?: string }) {
     super(message, options);

@@ -1,13 +1,23 @@
 import { FacilPaySignatureVerificationError } from '../errors';
+import type { StringMetadata } from '../types';
 import { constructEvent, type ConstructEventOptions, type WebhookPayload } from './verify';
 import type {
   DisputeOpenedEvent,
+  DisputeClosedEvent,
+  DisputeUpdatedEvent,
   FacilPayEvent,
+  PaymentLinkCreatedEvent,
+  PaymentLinkExpiredEvent,
+  PaymentLinkPaidEvent,
   PaymentCompletedEvent,
   PaymentCreatedEvent,
   PaymentExpiredEvent,
   PaymentFailedEvent,
   PaymentSplitProcessedEvent,
+  RecurringPaymentCancelledEvent,
+  RecurringPaymentChargedEvent,
+  RecurringPaymentCreatedEvent,
+  RecurringPaymentFailedEvent,
   RefundIssuedEvent,
   TestEvent,
   TransactionMultisigCompletedEvent,
@@ -25,34 +35,46 @@ import type {
  *
  * @internal
  */
-export interface WebhookEventMap {
-  'payment.created': PaymentCreatedEvent;
-  'payment.completed': PaymentCompletedEvent;
-  'payment.failed': PaymentFailedEvent;
-  'payment.expired': PaymentExpiredEvent;
-  'payment.split_processed': PaymentSplitProcessedEvent;
+export interface WebhookEventMap<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
+  'payment.created': PaymentCreatedEvent<TMeta>;
+  'payment.completed': PaymentCompletedEvent<TMeta>;
+  'payment.failed': PaymentFailedEvent<TMeta>;
+  'payment.expired': PaymentExpiredEvent<TMeta>;
+  'payment.split_processed': PaymentSplitProcessedEvent<TMeta>;
+  'payment_link.created': PaymentLinkCreatedEvent<TMeta>;
+  'payment_link.paid': PaymentLinkPaidEvent<TMeta>;
+  'payment_link.expired': PaymentLinkExpiredEvent<TMeta>;
   'refund.issued': RefundIssuedEvent;
   'dispute.opened': DisputeOpenedEvent;
+  'dispute.updated': DisputeUpdatedEvent;
+  'dispute.closed': DisputeClosedEvent;
+  'recurring_payment.created': RecurringPaymentCreatedEvent<TMeta>;
+  'recurring_payment.charged': RecurringPaymentChargedEvent<TMeta>;
+  'recurring_payment.failed': RecurringPaymentFailedEvent<TMeta>;
+  'recurring_payment.cancelled': RecurringPaymentCancelledEvent<TMeta>;
   'transaction.multisig_required': TransactionMultisigRequiredEvent;
   'transaction.multisig_completed': TransactionMultisigCompletedEvent;
   test: TestEvent;
 }
 
 /** An async or sync handler for a specific event type. */
-export type WebhookEventHandler<K extends WebhookEventType> = (
-  event: WebhookEventMap[K],
-) => void | Promise<void>;
+export type WebhookEventHandler<
+  K extends WebhookEventType,
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> = (event: WebhookEventMap<TMeta>[K]) => void | Promise<void>;
 
 /** The `on` map passed to {@link createWebhookHandler}. */
-export type WebhookHandlerMap = {
-  [K in WebhookEventType]?: WebhookEventHandler<K>;
+export type WebhookHandlerMap<TMeta extends StringMetadata<TMeta> = Record<string, string>> = {
+  [K in WebhookEventType]?: WebhookEventHandler<K, TMeta>;
 };
 
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
 
-export interface WebhookHandlerOptions extends ConstructEventOptions {
+export interface WebhookHandlerOptions<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> extends ConstructEventOptions {
   /**
    * The endpoint signing secret (`whsec_…`). Pass an array of two secrets
    * during key rotation — both are tried before rejecting.
@@ -76,25 +98,25 @@ export interface WebhookHandlerOptions extends ConstructEventOptions {
    * }
    * ```
    */
-  on: WebhookHandlerMap;
+  on: WebhookHandlerMap<TMeta>;
 }
 
 // ---------------------------------------------------------------------------
 // Shared verification + dispatch
 // ---------------------------------------------------------------------------
 
-async function verifyAndDispatch(
+async function verifyAndDispatch<TMeta extends StringMetadata<TMeta>>(
   rawBody: WebhookPayload,
   signature: string | null | undefined,
-  options: WebhookHandlerOptions,
+  options: WebhookHandlerOptions<TMeta>,
 ): Promise<'bad_signature' | 'ok' | 'handler_error'> {
   if (!signature) {
     return 'bad_signature';
   }
 
-  let event: FacilPayEvent;
+  let event: FacilPayEvent<TMeta>;
   try {
-    event = await constructEvent<FacilPayEvent>(rawBody, signature, options.secret, {
+    event = await constructEvent<FacilPayEvent<TMeta>>(rawBody, signature, options.secret, {
       tolerance: options.tolerance,
       now: options.now,
     });
@@ -106,8 +128,7 @@ async function verifyAndDispatch(
   }
 
   const handler = options.on[event.type as WebhookEventType] as
-    | WebhookEventHandler<WebhookEventType>
-    | undefined;
+    WebhookEventHandler<WebhookEventType, TMeta> | undefined;
 
   if (handler) {
     try {
@@ -156,7 +177,9 @@ export type FetchWebhookHandler = (request: Request) => Promise<Response>;
  * export { handler as POST };
  * ```
  */
-export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebhookHandler;
+export function createWebhookHandler<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+  options: WebhookHandlerOptions<TMeta>,
+): FetchWebhookHandler;
 
 // ---------------------------------------------------------------------------
 // Express adapter
@@ -214,13 +237,17 @@ export type ExpressWebhookHandler = (
  * );
  * ```
  */
-export function createWebhookHandler(options: WebhookHandlerOptions): ExpressWebhookHandler;
+export function createWebhookHandler<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+  options: WebhookHandlerOptions<TMeta>,
+): ExpressWebhookHandler;
 
 // ---------------------------------------------------------------------------
 // Overload implementation — returns both adapter types via `.express` property
 // ---------------------------------------------------------------------------
 
-export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebhookHandler {
+export function createWebhookHandler<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+  options: WebhookHandlerOptions<TMeta>,
+): FetchWebhookHandler {
   // Fetch (default) handler
   const fetchHandler: FetchWebhookHandler = async (request: Request): Promise<Response> => {
     const rawBody = await request.text();
@@ -246,9 +273,9 @@ export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebho
  * {@link createWebhookHandler}; the only difference is the calling convention
  * (`req, res, next`).
  */
-createWebhookHandler.express = function expressAdapter(
-  options: WebhookHandlerOptions,
-): ExpressWebhookHandler {
+createWebhookHandler.express = function expressAdapter<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+>(options: WebhookHandlerOptions<TMeta>): ExpressWebhookHandler {
   return async (req: ExpressRequest, res: ExpressResponse, next: NextFunction): Promise<void> => {
     // Express with express.raw() delivers the body as a Buffer.
     // Fall back to a string for frameworks that pre-parse it as text.
@@ -258,7 +285,9 @@ createWebhookHandler.express = function expressAdapter(
     } else if (typeof req.body === 'string') {
       rawBody = req.body;
     } else {
-      res.status(400).json({ error: 'Raw body unavailable. Add express.raw() before this handler.' });
+      res
+        .status(400)
+        .json({ error: 'Raw body unavailable. Add express.raw() before this handler.' });
       return;
     }
 

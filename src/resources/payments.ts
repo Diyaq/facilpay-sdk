@@ -9,7 +9,7 @@ import type { Payment, Refund } from '../types';
  *
  * Mirrors the API `CreatePaymentDto`.
  */
-export interface CreatePaymentParams {
+export interface CreatePaymentParams<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
   /** Amount in the smallest currency unit, must be >= 0.01. */
   amount: number;
   /** ISO 4217 currency code (exactly 3 characters). */
@@ -25,7 +25,7 @@ export interface CreatePaymentParams {
   /** Email of the payer. */
   payerEmail?: string;
   /** Arbitrary key/value metadata (max 20 entries, values max 500 characters). */
-  metadata?: Record<string, string>;
+  metadata?: TMeta;
   /** Lifetime of the payment in seconds. */
   expiresIn?: number;
   /** Identifier of the payment link this payment originates from. */
@@ -109,23 +109,27 @@ export interface PaymentInvoice {
 }
 
 /** Result of a single item in a bulk create request. */
-export interface BulkCreatePaymentResult {
+export interface BulkCreatePaymentResult<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   /** Index of the item in the original request payload. */
   index: number;
   /** Whether the item was created successfully. */
   success: boolean;
   /** The created payment when `success` is true. */
-  payment?: Payment;
+  payment?: Payment<TMeta>;
   /** Error message when `success` is false. */
   error?: string;
 }
 
 /** Response returned by {@link Payments.createBulk}. */
-export interface BulkCreatePaymentsResponseDto {
+export interface BulkCreatePaymentsResponseDto<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   /** Successfully created payments. */
-  successes: BulkCreatePaymentResult[];
+  successes: BulkCreatePaymentResult<TMeta>[];
   /** Items that failed to be created. */
-  failures: BulkCreatePaymentResult[];
+  failures: BulkCreatePaymentResult<TMeta>[];
 }
 
 /** Options accepted by {@link Payments.getQrCode}. */
@@ -176,9 +180,12 @@ export class Payments {
    * });
    * ```
    */
-  create(params: CreatePaymentParams, options?: PaymentsRequestOptions): Promise<Payment> {
+  create<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    params: CreatePaymentParams<TMeta>,
+    options?: PaymentsRequestOptions,
+  ): ResponsePromise<Payment<TMeta>> {
     validateCreatePaymentParams(params);
-    return this.http.post<Payment>('/v1/payments', params, withTestMode(options));
+    return this.http.post<Payment<TMeta>>('/v1/payments', params, withTestMode(options));
   }
 
   /**
@@ -197,8 +204,11 @@ export class Payments {
    * const payment = await facilpay.payments.retrieve('pay_123');
    * ```
    */
-  retrieve(id: string, options?: PaymentsRequestOptions): Promise<Payment> {
-    return this.http.get<Payment>(
+  retrieve<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: PaymentsRequestOptions,
+  ): ResponsePromise<Payment<TMeta>> {
+    return this.http.get<Payment<TMeta>>(
       `/v1/payments/${encodeURIComponent(id)}`,
       withTestMode(options),
     );
@@ -226,7 +236,7 @@ export class Payments {
    * }
    * ```
    */
-  list(
+  list<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
     params?: ListPaymentsParams,
     options?: PaymentsRequestOptions,
   ): Promise<Paginated<Payment>> {
@@ -259,8 +269,11 @@ export class Payments {
    * const payment = await facilpay.payments.cancel('pay_123');
    * ```
    */
-  cancel(id: string, options?: PaymentsRequestOptions): Promise<Payment> {
-    return this.http.post<Payment>(
+  cancel<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: PaymentsRequestOptions,
+  ): ResponsePromise<Payment<TMeta>> {
+    return this.http.post<Payment<TMeta>>(
       `/v1/payments/${encodeURIComponent(id)}/cancel`,
       {},
       withTestMode(options),
@@ -289,7 +302,7 @@ export class Payments {
     id: string,
     params?: RefundPaymentDto,
     options?: PaymentsRequestOptions,
-  ): Promise<Refund> {
+  ): ResponsePromise<Refund> {
     if (params?.amount !== undefined && params.amount <= 0) {
       throw new FacilPayValidationError('Refund amount must be greater than 0');
     }
@@ -374,7 +387,7 @@ export class Payments {
    * @throws {FacilPayAPIError} When the payment does not exist (`404`) or the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  timeline(id: string, options?: PaymentsRequestOptions): Promise<PaymentTimeline> {
+  timeline(id: string, options?: PaymentsRequestOptions): ResponsePromise<PaymentTimeline> {
     return this.http.get<PaymentTimeline>(
       `/v1/payments/${encodeURIComponent(id)}/timeline`,
       withTestMode(options),
@@ -392,7 +405,7 @@ export class Payments {
    * @throws {FacilPayAPIError} When the payment does not exist (`404`) or the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  invoice(id: string, options?: PaymentsRequestOptions): Promise<PaymentInvoice> {
+  invoice(id: string, options?: PaymentsRequestOptions): ResponsePromise<PaymentInvoice> {
     return this.http.post<PaymentInvoice>(
       `/v1/payments/${encodeURIComponent(id)}/invoice`,
       {},
@@ -411,7 +424,7 @@ export class Payments {
    * @throws {FacilPayAPIError} When the invoice does not exist (`404`) or the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  publicInvoice(token: string, options?: PaymentsRequestOptions): Promise<PaymentInvoice> {
+  publicInvoice(token: string, options?: PaymentsRequestOptions): ResponsePromise<PaymentInvoice> {
     return this.http.get<PaymentInvoice>(
       `/v1/payments/invoices/${encodeURIComponent(token)}`,
       withTestMode(options),
@@ -437,7 +450,7 @@ export class Payments {
   async createBulk(
     payments: CreatePaymentParams[],
     options?: PaymentsRequestOptions,
-  ): Promise<BulkCreatePaymentsResponseDto> {
+  ): ResponsePromise<BulkCreatePaymentsResponseDto<TMeta>> {
     for (const params of payments) {
       validateCreatePaymentParams(params);
     }
@@ -505,7 +518,7 @@ export class Payments {
     id: string,
     qrOptions?: GetQrCodeOptions,
     options?: PaymentsRequestOptions,
-  ): Promise<ArrayBuffer> {
+  ): ResponsePromise<ArrayBuffer> {
     return this.http.get<ArrayBuffer>(
       `/v1/payments/${encodeURIComponent(id)}/qr-code`,
       qrOptions ? { ...withTestMode(options), params: { ...qrOptions } } : withTestMode(options),
@@ -513,7 +526,7 @@ export class Payments {
   }
 }
 
-function withTestMode(options?: PaymentsRequestOptions): RequestOptions {
+function withTestMode(options?: PaymentsRequestOptions): BaseRequestOptions {
   if (!options?.testMode) {
     return options ?? {};
   }
@@ -523,7 +536,9 @@ function withTestMode(options?: PaymentsRequestOptions): RequestOptions {
   };
 }
 
-function validateCreatePaymentParams(params: CreatePaymentParams): void {
+function validateCreatePaymentParams<TMeta extends StringMetadata<TMeta>>(
+  params: CreatePaymentParams<TMeta>,
+): void {
   if (typeof params.amount !== 'number' || Number.isNaN(params.amount) || params.amount < 0.01) {
     throw new FacilPayValidationError('amount must be a number >= 0.01');
   }
@@ -540,7 +555,9 @@ function validateCreatePaymentParams(params: CreatePaymentParams): void {
     }
     for (const [, value] of entries) {
       if (typeof value !== 'string' || value.length > 500) {
-        throw new FacilPayValidationError('metadata values must be strings of at most 500 characters');
+        throw new FacilPayValidationError(
+          'metadata values must be strings of at most 500 characters',
+        );
       }
     }
   }

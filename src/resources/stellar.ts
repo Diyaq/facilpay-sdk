@@ -144,7 +144,7 @@ export class Stellar {
    * const balances = await facilpay.stellar.balances();
    * ```
    */
-  balances(options?: StellarRequestOptions): Promise<StellarBalance[]> {
+  balances(options?: StellarRequestOptions): ResponsePromise<StellarBalance[]> {
     return this.http.get<StellarBalance[]>('/v1/stellar/balances', withTestMode(options));
   }
 
@@ -163,7 +163,7 @@ export class Stellar {
    * const assets = await facilpay.stellar.assets();
    * ```
    */
-  assets(options?: StellarRequestOptions): Promise<StellarAsset[]> {
+  assets(options?: StellarRequestOptions): ResponsePromise<StellarAsset[]> {
     return this.http.get<StellarAsset[]>('/v1/stellar/assets', withTestMode(options));
   }
 
@@ -184,7 +184,7 @@ export class Stellar {
    * await facilpay.stellar.addTrustline({ assetCode: 'USDC', issuer: 'G...' });
    * ```
    */
-  addTrustline(params: TrustlineParams, options?: StellarRequestOptions): Promise<void> {
+  addTrustline(params: TrustlineParams, options?: StellarRequestOptions): ResponsePromise<void> {
     validateTrustlineParams(params);
     return this.http.post<void>('/v1/stellar/assets/trustline', params, withTestMode(options));
   }
@@ -206,7 +206,7 @@ export class Stellar {
    * await facilpay.stellar.removeTrustline({ assetCode: 'USDC', issuer: 'G...' });
    * ```
    */
-  removeTrustline(params: TrustlineParams, options?: StellarRequestOptions): Promise<void> {
+  removeTrustline(params: TrustlineParams, options?: StellarRequestOptions): ResponsePromise<void> {
     validateTrustlineParams(params);
     return this.http.delete<void>('/v1/stellar/assets/trustline', {
       ...withTestMode(options),
@@ -301,7 +301,7 @@ export class Stellar {
     id: string,
     params: SignTransactionParams,
     options?: StellarRequestOptions,
-  ): Promise<StellarTransaction> {
+  ): ResponsePromise<StellarTransaction> {
     if (!id || typeof id !== 'string') {
       throw new FacilPayValidationError('`id` is required.');
     }
@@ -330,7 +330,7 @@ export class Stellar {
    * const { mode } = await facilpay.stellar.mode();
    * ```
    */
-  mode(options?: StellarRequestOptions): Promise<StellarMode> {
+  mode(options?: StellarRequestOptions): ResponsePromise<StellarMode> {
     return this.http.get<StellarMode>('/v1/stellar/mode', withTestMode(options));
   }
 
@@ -357,7 +357,7 @@ export class Stellar {
   fundTestnet(
     params: FundTestnetParams,
     options?: StellarRequestOptions,
-  ): Promise<FundTestnetResponse> {
+  ): ResponsePromise<FundTestnetResponse> {
     if (this.apiKey && this.apiKey.startsWith(LIVE_KEY_PREFIX)) {
       throw new FacilPayValidationError(
         '`fundTestnet` is only available with a test key; live keys cannot fund testnet accounts.',

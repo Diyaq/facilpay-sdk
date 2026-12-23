@@ -3,6 +3,7 @@ import {
   FacilPayAPIError,
   FacilPayConnectionError,
   FacilPayError,
+  FacilPayRateLimitError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
   FacilPayTimeoutError,
@@ -18,6 +19,7 @@ export {
   FacilPayAPIError,
   FacilPayConnectionError,
   FacilPayError,
+  FacilPayRateLimitError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
   FacilPayTimeoutError,
@@ -27,8 +29,22 @@ export {
   isFacilPayConnectionError,
   VERSION,
 };
-export type { FacilPayOptions, Environment } from './client';
-export type { Logger } from './core/http';
+export { formatAmount, fromMinorUnits, toMinorUnits } from './amount';
+export type {
+  FacilPayOptions,
+  FacilPayEnvironment,
+  FacilPayEnvironment as Environment,
+} from './client';
+export type {
+  HttpResponse,
+  Logger,
+  OnResponse,
+  ResponsePromise,
+  RetryOptions,
+  WithResponse,
+} from './core/http';
+export type { RateLimitInfo } from './core/errors';
+export type { Payment, PaymentStatus, StringMetadata } from './types';
 
 // Every resource module, including its parameter and response types, so
 // consumers can type their own wrappers without deep imports.
@@ -63,19 +79,29 @@ export type {
   NextFunction,
 } from './webhooks/handler';
 export type {
+  DisputeClosedEvent,
   DisputeOpenedEvent,
+  DisputeUpdatedEvent,
   FacilPayEvent,
+  PaymentLinkCreatedEvent,
+  PaymentLinkExpiredEvent,
+  PaymentLinkPaidEvent,
   PaymentCompletedEvent,
   PaymentCreatedEvent,
   PaymentExpiredEvent,
   PaymentFailedEvent,
   PaymentSplitProcessedEvent,
+  RecurringPaymentCancelledEvent,
+  RecurringPaymentChargedEvent,
+  RecurringPaymentCreatedEvent,
+  RecurringPaymentFailedEvent,
   RefundIssuedEvent,
   TestEvent,
   TestEventData,
   TransactionMultisigCompletedEvent,
   TransactionMultisigRequiredEvent,
   WebhookEnvelope,
+  WebhookEventCatalog,
   WebhookEventType,
 } from './webhooks/events';
 
