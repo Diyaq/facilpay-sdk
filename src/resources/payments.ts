@@ -1,10 +1,8 @@
 import { FacilPayValidationError } from '../errors';
-import type {
-  BaseRequestOptions,
-  HttpClient,
-  ResponsePromise,
-} from '../core/http';
-import type { Paginated, Payment, Refund, StringMetadata } from '../types';
+import { normalizeDateFilter } from './date-filters';
+import type { HttpClient, RequestOptions } from '../http';
+import type { PagePromise } from '../core/pagination';
+import type { Payment, Refund } from '../types';
 
 /**
  * Parameters accepted by {@link Payments.create}.
@@ -62,8 +60,8 @@ export interface RefundPaymentDto {
 /** Filters accepted by {@link Payments.list}. */
 export interface ListPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   page?: number;
   limit?: number;
   sortBy?: string;
@@ -73,8 +71,8 @@ export interface ListPaymentsParams {
 /** Filters accepted by {@link Payments.export}. */
 export interface ExportPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   merchantId?: string;
 }
 
@@ -144,6 +142,8 @@ export interface GetQrCodeOptions {
 export interface PaymentsRequestOptions extends BaseRequestOptions {
   /** When true, sends the `x-test-mode: true` header. */
   testMode?: boolean;
+  /** Maximum number of payments per bulk request. Defaults to 100. */
+  batchSize?: number;
 }
 
 /**
@@ -151,6 +151,8 @@ export interface PaymentsRequestOptions extends BaseRequestOptions {
  *
  * Exposed as `facilpay.payments`.
  */
+const DEFAULT_BULK_BATCH_SIZE = 100;
+
 export class Payments {
   constructor(private readonly http: HttpClient) {}
 
@@ -215,26 +217,39 @@ export class Payments {
   /**
    * List payments with optional filters.
    *
+   * Returns a page that is also an `AsyncIterable`: `await` it for the first
+   * page, or use `for await` to iterate every payment across all pages.
+   *
    * `GET /v1/payments`
    *
    * @param params - Optional status, date range, paging and sorting filters.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
-   * @returns A page of payments.
+   * @returns A page of payments that can be iterated across all pages.
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    *
    * @example
    * ```ts
    * const page = await facilpay.payments.list({ status: 'succeeded', limit: 20 });
+   * for await (const payment of facilpay.payments.list({ status: 'succeeded' })) {
+   *   console.log(payment.id);
+   * }
    * ```
    */
   list<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
     params?: ListPaymentsParams,
     options?: PaymentsRequestOptions,
-  ): ResponsePromise<Paginated<Payment<TMeta>>> {
-    return this.http.get<Paginated<Payment<TMeta>>>(
+  ): Promise<Paginated<Payment>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
+    return this.http.get<Paginated<Payment>>(
       '/v1/payments',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
   }
 
@@ -309,11 +324,56 @@ export class Payments {
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  export(params?: ExportPaymentsParams, options?: PaymentsRequestOptions): ResponsePromise<string> {
+  export(
+    params?: ExportPaymentsParams,
+    options?: PaymentsRequestOptions,
+  ): Promise<string> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<string>(
       '/v1/payments/export',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
+  }
+
+  /**
+   * Stream a CSV export of payments without buffering the full response.
+   *
+   * The timeout applies until response headers are received; once streaming
+   * begins the timer is cleared so large exports can be consumed. Pass
+   * `options.signal` to cancel the stream at any time.
+   *
+   * `GET /v1/payments/export`
+   *
+   * @param params - Optional status, date range and merchant filters.
+   * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
+   * @returns A readable byte stream of the CSV payload.
+   * @throws {FacilPayAPIError} When the API rejects the request.
+   * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
+   */
+  exportStream(
+    params?: ExportPaymentsParams,
+    options?: PaymentsRequestOptions,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
+    const base = withTestMode(options);
+    return this.http.requestStream({
+      method: 'GET',
+      path: '/v1/payments/export',
+      ...base,
+      query: normalized ? ({ ...normalized } as any) : undefined,
+    });
   }
 
   /**
@@ -374,6 +434,10 @@ export class Payments {
   /**
    * Create multiple payments in a single request.
    *
+   * Large inputs are split into batches. Each batch is sent as a separate
+   * request with its own idempotency key (derived from the caller's key when
+   * provided).
+   *
    * `POST /v1/payments/bulk`
    *
    * @param payments - Payments to create.
@@ -383,18 +447,60 @@ export class Payments {
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  createBulk<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
-    payments: CreatePaymentParams<TMeta>[],
+  async createBulk(
+    payments: CreatePaymentParams[],
     options?: PaymentsRequestOptions,
   ): ResponsePromise<BulkCreatePaymentsResponseDto<TMeta>> {
     for (const params of payments) {
       validateCreatePaymentParams(params);
     }
-    return this.http.post<BulkCreatePaymentsResponseDto<TMeta>>(
-      '/v1/payments/bulk',
-      { payments },
-      withTestMode(options),
-    );
+    if (payments.length === 0) {
+      return { successes: [], failures: [] };
+    }
+
+    const batchSize = options?.batchSize ?? DEFAULT_BULK_BATCH_SIZE;
+    if (!Number.isInteger(batchSize) || batchSize <= 0) {
+      throw new FacilPayValidationError('batchSize must be a positive integer');
+    }
+
+    const successes: BulkCreatePaymentResult[] = [];
+    const failures: BulkCreatePaymentResult[] = [];
+    const baseOptions = withTestMode(options);
+    const baseIdempotencyKey = (options as { idempotencyKey?: string } | undefined)?.idempotencyKey;
+
+    const totalBatches = Math.ceil(payments.length / batchSize);
+    for (let offset = 0; offset < payments.length; offset += batchSize) {
+      const batch = payments.slice(offset, offset + batchSize);
+      const batchIndex = Math.floor(offset / batchSize);
+      const batchOptions = {
+        ...baseOptions,
+        ...(baseIdempotencyKey
+          ? { idempotencyKey: totalBatches === 1 ? baseIdempotencyKey : `${baseIdempotencyKey}-${batchIndex}` }
+          : {}),
+      };
+
+      try {
+        const result = await this.http.post<BulkCreatePaymentsResponseDto>(
+          '/v1/payments/bulk',
+          { payments: batch },
+          batchOptions,
+        );
+        for (const item of result.successes ?? []) {
+          successes.push({ ...item, index: item.index + offset });
+        }
+        for (const item of result.failures ?? []) {
+          failures.push({ ...item, index: item.index + offset });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        for (let i = 0; i < batch.length; i++) {
+          failures.push({ index: offset + i, success: false, error: message });
+        }
+        break;
+      }
+    }
+
+    return { successes, failures };
   }
 
   /**

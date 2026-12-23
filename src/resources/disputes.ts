@@ -1,6 +1,7 @@
 import type { HttpClient, ResponsePromise } from '../core/http';
 import { paginate, type PageEnvelope, type PagePromise } from '../core/pagination';
 import type { PaginationParams } from '../types';
+import type { ResourceRequestOptions } from './request-options';
 
 /**
  * Status of a dispute as returned by the FacilPay API.
@@ -89,10 +90,11 @@ export class DisputesResource {
    * const dispute = await facilpay.disputes.create('pay_123', { reason: 'fraudulent' });
    * ```
    */
-  create(paymentId: string, params: CreateDisputeDto): ResponsePromise<Dispute> {
+  create(paymentId: string, params: CreateDisputeDto, options?: ResourceRequestOptions): Promise<Dispute> {
     return this.client.post<Dispute>(
       `/v1/payments/${encodeURIComponent(paymentId)}/dispute`,
       params,
+      options,
     );
   }
 
@@ -116,10 +118,11 @@ export class DisputesResource {
    * }
    * ```
    */
-  list(params?: ListDisputesParams): PagePromise<Dispute> {
+  list(params?: ListDisputesParams, options?: ResourceRequestOptions): PagePromise<Dispute> {
     const limit = (params as { limit?: number } | undefined)?.limit ?? 20;
     return paginate<Dispute>((page) =>
       this.client.get<PageEnvelope<Dispute>>('/v1/disputes', {
+        ...options,
         params: { ...params, page, limit },
       }),
     );
@@ -140,8 +143,8 @@ export class DisputesResource {
    * const dispute = await facilpay.disputes.retrieve('dsp_123');
    * ```
    */
-  retrieve(id: string): ResponsePromise<Dispute> {
-    return this.client.get<Dispute>(`/v1/disputes/${encodeURIComponent(id)}`);
+  retrieve(id: string, options?: ResourceRequestOptions): Promise<Dispute> {
+    return this.client.get<Dispute>(`/v1/disputes/${encodeURIComponent(id)}`, options);
   }
 
   /**
@@ -160,8 +163,8 @@ export class DisputesResource {
    * await facilpay.disputes.update('dsp_123', { evidence: { trackingNumber: '1Z999' } });
    * ```
    */
-  update(id: string, params: UpdateDisputeDto): ResponsePromise<Dispute> {
-    return this.client.patch<Dispute>(`/v1/disputes/${encodeURIComponent(id)}`, params);
+  update(id: string, params: UpdateDisputeDto, options?: ResourceRequestOptions): Promise<Dispute> {
+    return this.client.patch<Dispute>(`/v1/disputes/${encodeURIComponent(id)}`, params, options);
   }
 
   /**
@@ -189,8 +192,8 @@ export class DisputesResource {
   uploadEvidence(
     id: string,
     file: Blob | FormData,
-    options: UploadDisputeEvidenceOptions = {},
-  ): ResponsePromise<Dispute> {
+    options: (UploadDisputeEvidenceOptions & ResourceRequestOptions) = {},
+  ): Promise<Dispute> {
     let form: FormData;
     if (file instanceof FormData) {
       form = file;
@@ -203,9 +206,11 @@ export class DisputesResource {
         options.filename ?? (file as Blob & { name?: string }).name ?? 'evidence';
       form.append(options.field ?? 'file', file, filename);
     }
+    const { signal, timeout, headers, idempotencyKey } = options as ResourceRequestOptions;
     return this.client.post<Dispute>(
       `/v1/disputes/${encodeURIComponent(id)}/evidence`,
       form,
+      { signal, timeout, headers, idempotencyKey },
     );
   }
 }

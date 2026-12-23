@@ -10,6 +10,8 @@ import type { WithResponse } from './http';
  * (yielding every item across all pages).
  */
 
+import { FacilPayValidationError } from './errors';
+
 export interface PageEnvelope<T> {
   data: T[];
   total: number;
@@ -43,9 +45,19 @@ export type PageFetcher<T> = (
   withResponse?: () => Promise<WithResponse<PageEnvelope<T>>>;
 };
 
-function buildPage<T>(envelope: PageEnvelope<T>, fetchPage: PageFetcher<T>): Page<T> {
-  const { data, total, page, limit } = envelope;
-  const hasMore = page * limit < total;
+function buildPage<T>(
+  envelope: PageEnvelope<T>,
+  fetchPage: PageFetcher<T>,
+  requestedPage: number,
+): Page<T> {
+  const data = envelope.data ?? [];
+  const page = typeof envelope.page === 'number' ? envelope.page : requestedPage;
+  const limit = typeof envelope.limit === 'number' ? envelope.limit : (data.length || 1);
+  const total = typeof envelope.total === 'number' ? envelope.total : data.length;
+  const hasMore =
+    typeof (envelope as { hasMore?: unknown }).hasMore === 'boolean'
+      ? (envelope as unknown as { hasMore: boolean }).hasMore
+      : page * limit < total;
 
   return {
     data,
@@ -63,8 +75,7 @@ function buildPage<T>(envelope: PageEnvelope<T>, fetchPage: PageFetcher<T>): Pag
 }
 
 function createPagePromise<T>(fetchPage: PageFetcher<T>, page: number): PagePromise<T> {
-  const firstRequest = fetchPage(page);
-  const firstPage = firstRequest.then((envelope) => buildPage(envelope, fetchPage));
+  const firstPage = fetchPage(page).then((envelope) => buildPage(envelope, fetchPage, page));
 
   const promise = firstPage as PagePromise<T>;
 
@@ -108,6 +119,17 @@ function createPagePromise<T>(fetchPage: PageFetcher<T>, page: number): PageProm
     return items;
   };
 
+  promise.pages = async function* (): AsyncGenerator<Page<T>, void, void> {
+    let current: Page<T> = await firstPage;
+    yield current;
+    while (current.hasMore) {
+      const next = current.nextPage();
+      if (!next) return;
+      current = await next;
+      yield current;
+    }
+  };
+
   return promise;
 }
 
@@ -122,14 +144,25 @@ export interface PagePromise<T> extends Promise<Page<T>>, AsyncIterable<T> {
    * Collects items across all pages, stopping at the required `limit` cap.
    */
   toArray(options: ToArrayOptions): Promise<T[]>;
+  /**
+   * Iterates over each page (instead of each item). Pages are fetched lazily.
+   */
+  pages(): AsyncIterable<Page<T>>;
 }
 
 /**
  * Creates a `PagePromise<T>` from a page fetcher. The fetcher receives a
  * 1-based page number and returns the raw response envelope.
  */
-export function paginate<T>(fetchPage: PageFetcher<T>): PagePromise<T> {
-  return createPagePromise(fetchPage, 1);
+function normalizeStartPage(page: number): number {
+  if (!Number.isInteger(page) || page < 1) {
+    throw new FacilPayValidationError('Page must be a positive integer (>= 1).');
+  }
+  return page;
+}
+
+export function paginate<T>(fetchPage: PageFetcher<T>, startPage = 1): PagePromise<T> {
+  return createPagePromise(fetchPage, normalizeStartPage(startPage));
 }
 
 /**
@@ -147,6 +180,7 @@ export type PageQuery = Record<string, string | number | boolean | undefined>;
 export function paginateQuery<T>(
   fetchPage: (page: number, query: PageQuery) => Promise<PageEnvelope<T>>,
   query: PageQuery = {},
+  startPage = 1,
 ): PagePromise<T> {
-  return createPagePromise((page) => fetchPage(page, query), 1);
+  return createPagePromise((page) => fetchPage(page, query), normalizeStartPage(startPage));
 }

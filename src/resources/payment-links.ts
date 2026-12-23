@@ -1,8 +1,5 @@
 import type { HttpClient } from '../core/http';
-import type { ResponsePromise } from '../core/http';
 import { paginate, type PagePromise } from '../core/pagination';
-import type { StringMetadata } from '../types';
-import type { ResourceRequestOptions } from './request-options';
 
 export type PaymentLinkSortBy = 'createdAt' | 'amount' | 'views' | 'completions' | 'updatedAt';
 
@@ -138,15 +135,14 @@ export class PaymentLinksResource {
    * const all = await facilpay.paymentLinks.list().toArray();
    * ```
    */
-  list<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
-    params: ListPaymentLinksParams = {},
-    options?: ResourceRequestOptions,
-  ): PagePromise<PaymentLink<TMeta>> {
-    return paginate<PaymentLink<TMeta>>((page) =>
-      this.http.get<ListPaymentLinksResponse<TMeta>>('/v1/payment-links', {
-        query: { ...params, page },
-        ...options,
-      }),
+  list(params: ListPaymentLinksParams = {}): PagePromise<PaymentLink> {
+    const { page: startPage, ...query } = params as ListPaymentLinksParams & { page?: number };
+    return paginate<PaymentLink>(
+      (page) =>
+        this.http.get<ListPaymentLinksResponse>('/v1/payment-links', {
+          query: { ...query, page },
+        }),
+      startPage ?? 1,
     );
   }
 

@@ -6,6 +6,11 @@ import {
   FacilPayRateLimitError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
+  FacilPayTimeoutError,
+  FacilPayAbortError,
+  isFacilPayError,
+  isFacilPayAPIError,
+  isFacilPayConnectionError,
 } from './core/errors';
 import { VERSION } from './core/version';
 
@@ -17,6 +22,11 @@ export {
   FacilPayRateLimitError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
+  FacilPayTimeoutError,
+  FacilPayAbortError,
+  isFacilPayError,
+  isFacilPayAPIError,
+  isFacilPayConnectionError,
   VERSION,
 };
 export { formatAmount, fromMinorUnits, toMinorUnits } from './amount';

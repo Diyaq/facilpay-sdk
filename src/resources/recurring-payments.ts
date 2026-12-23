@@ -144,20 +144,17 @@ export class RecurringPaymentsResource {
    * }
    * ```
    */
-  list<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
-    params?: ListRecurringPaymentsParams,
-  ): PagePromise<RecurringPayment<TMeta>> {
+  list(params?: ListRecurringPaymentsParams, options?: ResourceRequestOptions): PagePromise<RecurringPayment> {
     const limit = params?.limit ?? 20;
     // The API is offset-based; translate the 1-based page into an offset and
     // adapt the envelope to the page shape consumed by `paginate`.
-    return paginate<RecurringPayment<TMeta>>((page) =>
-      mapResponsePromise(
-        this.client.get<ListRecurringPaymentsResponse<TMeta>>('/v1/recurring-payments', {
-          params: { ...params, limit, offset: (page - 1) * limit },
-        }),
-        (response) => ({ data: response.data, total: response.total, page, limit }),
-      ),
-    );
+    return paginate<RecurringPayment>(async (page) => {
+      const response = await this.client.get<ListRecurringPaymentsResponse>(
+        '/v1/recurring-payments',
+        { ...options, params: { ...params, limit, offset: (page - 1) * limit } },
+      );
+      return { data: response.data, total: response.total, page, limit };
+    });
   }
 
   /**
@@ -293,15 +290,15 @@ export class RecurringPaymentsResource {
     id: string,
     action: 'pause' | 'resume' | 'cancel',
     options?: ResourceRequestOptions,
-  ): ResponsePromise<RecurringPayment<TMeta>> {
-    const request = this.client.post<RecurringPayment<TMeta>>(
-      `/v1/recurring-payments/${id}/${action}`,
-      undefined,
-      options,
-    );
-    const data = request.catch((error) => mapStateTransitionError(action, error));
-    return responsePromiseFrom(data, () =>
-      request.withResponse().then(({ response }) => response),
-    );
+  ): Promise<RecurringPayment> {
+    try {
+      return await this.client.post<RecurringPayment>(
+        `/v1/recurring-payments/${id}/${action}`,
+        {},
+        options,
+      );
+    } catch (error) {
+      return mapStateTransitionError(action, error);
+    }
   }
 }

@@ -1,17 +1,10 @@
-import {
-  FacilPayAPIError,
-  FacilPayConnectionError,
-  FacilPayError,
-  FacilPayRateLimitError,
-  type RateLimitInfo,
-} from './errors';
-import { generateIdempotencyKey, validateIdempotencyKey } from './idempotency';
-import { paginate, type PageEnvelope, type PagePromise } from './pagination';
+import { FacilPayConnectionError, FacilPayError, FacilPayTimeoutError, FacilPayAbortError, createApiError } from './errors';
 import { detectRuntime, VERSION, clientUserAgent } from './version';
+import { redactForLog } from './redaction';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
 
-export type ResponseType = 'json' | 'text' | 'arrayBuffer';
+export type ResponseType = 'json' | 'text' | 'arrayBuffer' | 'stream';
 
 export type QueryValue =
   | string
@@ -84,6 +77,12 @@ export interface Logger {
   error?: (...args: (string | object)[]) => unknown;
 }
 
+export interface AppInfo {
+  name: string;
+  version?: string;
+  url?: string;
+}
+
 export interface HttpClientOptions {
   baseUrl?: string;
   apiKey?: string;
@@ -101,12 +100,8 @@ export interface HttpClientOptions {
    * `DELETE`) are only retried when an `Idempotency-Key` is present.
    */
   maxRetries?: number;
-  /**
-   * Client retry policy. Per-request retry options override individual fields.
-   */
-  retry?: RetryOptions;
-  /** Observes each HTTP response, including responses that will be retried. */
-  onResponse?: OnResponse;
+  /** Identifies a plugin/integration built on top of the SDK. */
+  appInfo?: AppInfo;
 }
 
 export type OnResponse = (response: HttpResponse<unknown>) => void | Promise<void>;
@@ -247,29 +242,6 @@ function serializeQueryValue(value: Exclude<QueryValue, undefined>): string {
   return String(value);
 }
 
-const REDACTED = '[REDACTED]';
-const EMAIL_PATTERN = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
-const TOKEN_PATTERN = /\b(?:whsec_[A-Z0-9_-]+|fp_(?:live|test)_[A-Z0-9_-]+)\b/gi;
-const SENSITIVE_KEY_PATTERN = /authorization|x-api-key|secret/i;
-
-function redactString(value: string): string {
-  return value.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]').replace(TOKEN_PATTERN, REDACTED);
-}
-
-function redactForLog(value: unknown, key?: string): unknown {
-  if (key && SENSITIVE_KEY_PATTERN.test(key)) return REDACTED;
-  if (typeof value === 'string') return redactString(value);
-  if (Array.isArray(value)) return value.map((item) => redactForLog(item));
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([childKey, childValue]) => [
-        childKey,
-        redactForLog(childValue, childKey),
-      ]),
-    );
-  }
-  return value;
-}
 
 /**
  * Whether a request body must be sent as-is rather than JSON-encoded.
@@ -281,6 +253,29 @@ export function isRawBody(body: unknown): body is FormData | Blob {
     (typeof FormData !== 'undefined' && body instanceof FormData) ||
     (typeof Blob !== 'undefined' && body instanceof Blob)
   );
+}
+
+function hasInvalidHeaderValue(value: string): boolean {
+  return /[\r\n]/.test(value);
+}
+
+export function validateAppInfo(appInfo: AppInfo): void {
+  if (typeof appInfo.name !== 'string' || appInfo.name.trim().length === 0 || hasInvalidHeaderValue(appInfo.name)) {
+    throw new FacilPayError('Invalid `appInfo.name`: expected a non-empty string without line breaks.');
+  }
+  if (appInfo.version !== undefined && (typeof appInfo.version !== 'string' || appInfo.version.length === 0 || hasInvalidHeaderValue(appInfo.version))) {
+    throw new FacilPayError('Invalid `appInfo.version`: expected a string without line breaks.');
+  }
+  if (appInfo.url !== undefined && (typeof appInfo.url !== 'string' || appInfo.url.length === 0 || hasInvalidHeaderValue(appInfo.url))) {
+    throw new FacilPayError('Invalid `appInfo.url`: expected a string without line breaks.');
+  }
+}
+
+export function formatAppInfo(appInfo: AppInfo): string {
+  let out = appInfo.name.trim();
+  if (appInfo.version) out += `/${appInfo.version.trim()}`;
+  if (appInfo.url) out += ` (${appInfo.url.trim()})`;
+  return out;
 }
 
 function serializeBody(body: unknown): BodyInit | undefined {
@@ -297,6 +292,16 @@ function getEnvironmentLogger(): Logger | undefined {
   return console;
 }
 
+function extractErrorDetails(body: unknown): string[] {
+  if (body !== null && typeof body === 'object') {
+    const message = (body as { message?: unknown }).message;
+    if (Array.isArray(message)) {
+      return message.filter((m): m is string => typeof m === 'string');
+    }
+  }
+  return [];
+}
+
 /**
  * Resolve the message for a failed response, preferring the API's own
  * `message` field when the body carries one.
@@ -309,6 +314,10 @@ function extractErrorMessage(body: unknown, status: number): string {
     const message = (body as { message?: unknown }).message;
     if (typeof message === 'string' && message.length > 0) {
       return `Request failed with status ${status}: ${message}`;
+    }
+    if (Array.isArray(message)) {
+      const parts = message.filter((m): m is string => typeof m === 'string');
+      if (parts.length > 0) return parts.join('; ');
     }
   }
   return `Request failed with status ${status}`;
@@ -453,11 +462,12 @@ export class HttpClient {
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
   private readonly logger?: Logger;
-  private readonly onResponse?: OnResponse;
+  private readonly appInfo?: AppInfo;
 
   constructor(options: HttpClientOptions = {}) {
-    validateRetryOptions(options.maxRetries, options.retry);
-    validateOnResponse(options.onResponse);
+    if (options.appInfo) {
+      validateAppInfo(options.appInfo);
+    }
     this.baseUrl = stripTrailingSlashes(options.baseUrl ?? DEFAULT_BASE_URL);
     this.version = options.version ?? VERSION;
     this.timeout = options.timeout ?? DEFAULT_TIMEOUT;
@@ -472,7 +482,7 @@ export class HttpClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
     this.logger = options.logger ?? getEnvironmentLogger();
-    this.onResponse = options.onResponse;
+    this.appInfo = options.appInfo;
   }
 
   private buildHeaders(
@@ -481,13 +491,16 @@ export class HttpClient {
     correlationId?: string,
     rawBody = false,
   ): Record<string, string> {
+    const userAgent = this.appInfo
+      ? `${clientUserAgent(this.version)} ${formatAppInfo(this.appInfo)}`
+      : clientUserAgent(this.version);
     const headers: Record<string, string> = {
       // Raw (FormData/Blob) bodies let `fetch` set the Content-Type so the
       // multipart boundary is correct.
       ...(rawBody ? {} : { 'Content-Type': 'application/json' }),
       Accept: 'application/json',
-      'User-Agent': clientUserAgent(this.version),
-      'X-FacilPay-Client': clientUserAgent(this.version),
+      'User-Agent': userAgent,
+      'X-FacilPay-Client': userAgent,
       ...this.defaultHeaders,
       ...extra,
     };
@@ -736,10 +749,10 @@ export class HttpClient {
         });
         cleanupAttempt();
         if (timedOut) {
-          throw new FacilPayConnectionError(`Request timed out after ${timeout}ms`, error);
+          throw new FacilPayTimeoutError(timeout, error);
         }
         if (error instanceof Error && error.name === 'AbortError') {
-          throw new FacilPayConnectionError('Request was aborted', error);
+          throw new FacilPayAbortError(error);
         }
         throw new FacilPayConnectionError('Network request failed', error);
       }
@@ -754,6 +767,7 @@ export class HttpClient {
   }
 
   private async parseBody(response: Response, responseType: ResponseType): Promise<unknown> {
+    if (responseType === 'stream') return response.body;
     if (responseType === 'arrayBuffer') return response.arrayBuffer();
     if (responseType === 'text') return response.text();
     const text = await response.text();
@@ -762,6 +776,113 @@ export class HttpClient {
       return JSON.parse(text);
     } catch {
       return text;
+    }
+  }
+
+  /**
+   * Sends a request and returns the response body as a stream without buffering it.
+   *
+   * Error responses are read and thrown as {@link FacilPayError}. The timeout
+   * (defaulting to the client timeout) applies until the response headers are
+   * received; after that the timer is cleared so large bodies can be consumed
+   * without being cut off. An explicit `signal` aborts the request/stream at any
+   * time.
+   */
+  async requestStream<TBody = unknown>(
+    options: RequestOptions<TBody>,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const {
+      method = 'GET',
+      path,
+      query,
+      body,
+      headers,
+      idempotencyKey: providedIdempotencyKey,
+      correlationId,
+      signal,
+      timeout = this.timeout,
+    } = options;
+
+    let idempotencyKey: string | undefined;
+    if (providedIdempotencyKey !== undefined) {
+      idempotencyKey = validateIdempotencyKey(providedIdempotencyKey);
+    } else if (method === 'POST') {
+      idempotencyKey = generateIdempotencyKey();
+    }
+
+    const url = buildUrl(this.baseUrl, path, query);
+    const requestHeaders = this.buildHeaders(
+      headers,
+      idempotencyKey,
+      correlationId,
+      isRawBody(body),
+    );
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = timeout > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeout)
+      : undefined;
+    const onExternalAbort = (): void => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const response = await this.fetchImpl(url, {
+        method,
+        headers: requestHeaders,
+        body: serializeBody(body),
+        signal: controller.signal,
+      });
+
+      if (timer) clearTimeout(timer);
+
+      if (!response.ok) {
+        const requestId = response.headers.get('x-request-id') ?? undefined;
+        const responseCorrelationId = response.headers.get('x-correlation-id') ?? undefined;
+        const responseBody = await this.parseBody(response, 'json');
+        throw createApiError(response.status, {
+          body: responseBody,
+          requestId,
+          correlationId: responseCorrelationId,
+          retryAfter: parseRetryAfter(response.headers),
+        });
+      }
+
+      if (!response.body) {
+        throw new FacilPayConnectionError('Streaming response body is not available');
+      }
+
+      // Do not log or consume the response body for streams.
+      this.logRequest('debug', {
+        method,
+        path,
+        query,
+        status: response.status,
+        requestId: response.headers.get('x-request-id') ?? undefined,
+        request: { headers: requestHeaders, body: isRawBody(body) ? '[stream/body]' : body },
+        response: { headers: responseHeadersToObject(response.headers), body: '[stream]' },
+      });
+
+      return response.body as ReadableStream<Uint8Array>;
+    } catch (error) {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+      if (error instanceof FacilPayError) throw error;
+      if (timedOut) {
+        throw new FacilPayConnectionError(`Request timed out after ${timeout}ms`, error);
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new FacilPayConnectionError('Request was aborted', error);
+      }
+      throw new FacilPayConnectionError('Network request failed', error);
+    } finally {
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
     }
   }
 
@@ -878,21 +999,18 @@ export class HttpClient {
       params?: object;
     } = {},
   ): PagePromise<T> {
-    const {
-      page: _initialPage,
-      limit = 20,
-      ...restParams
-    } = (params ?? {}) as {
+    const { page: startPage, limit = 20, ...restParams } = (params ?? {}) as {
       page?: number;
       limit?: number;
     } & Record<string, unknown>;
-    void _initialPage;
     const base = this.unwrapOptions(options);
-    return paginate<T>((page) =>
-      this.get<PageEnvelope<T>>(path, {
-        ...base,
-        query: { ...base.query, ...(restParams as QueryParams), page, limit },
-      }),
+    return paginate<T>(
+      (page) =>
+        this.get<PageEnvelope<T>>(path, {
+          ...base,
+          query: { ...base.query, ...(restParams as QueryParams), page, limit },
+        }),
+      startPage ?? 1,
     );
   }
 }
