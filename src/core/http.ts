@@ -50,6 +50,11 @@ export interface RequestOptions<TBody = unknown> {
    * Maximum retries for this request. Shorthand for `retry.maxRetries`.
    */
   maxRetries?: number;
+  /**
+   * Overall time budget (ms) for the whole request, including all attempts
+   * and backoff sleeps. When exceeded, the last error is thrown.
+   */
+  totalTimeout?: number;
 }
 
 /**
@@ -86,6 +91,13 @@ export interface AppInfo {
 export interface HttpClientOptions {
   baseUrl?: string;
   apiKey?: string;
+  /**
+   * Function that returns an API key per request. When set, the key is
+   * resolved for each request and concurrent lookups share one pending call.
+   */
+  apiKeyProvider?: () => string | Promise<string>;
+  /** Internal hook invoked when a provider key is resolved. */
+  onApiKeyResolved?: (key: string) => void;
   version?: string;
   timeout?: number;
   fetch?: typeof fetch;
@@ -449,6 +461,13 @@ export function isRetryableStatus(status: number, body?: unknown): boolean {
   return false;
 }
 
+type ConcurrencyWaiter = {
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+};
+
 export class HttpClient {
   readonly baseUrl: string;
   readonly version: string;
@@ -459,6 +478,8 @@ export class HttpClient {
   > &
     Pick<RetryOptions, 'retryOn'>;
   private readonly apiKey?: string;
+  private readonly apiKeyProvider?: () => string | Promise<string>;
+  private readonly onApiKeyResolved?: (key: string) => void;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
   private readonly logger?: Logger;
@@ -479,6 +500,8 @@ export class HttpClient {
     };
     this.maxRetries = this.retryPolicy.maxRetries;
     this.apiKey = options.apiKey;
+    this.apiKeyProvider = options.apiKeyProvider;
+    this.onApiKeyResolved = options.onApiKeyResolved;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
     this.logger = options.logger ?? getEnvironmentLogger();
@@ -490,6 +513,7 @@ export class HttpClient {
     idempotencyKey?: string,
     correlationId?: string,
     rawBody = false,
+    apiKey?: string,
   ): Record<string, string> {
     const userAgent = this.appInfo
       ? `${clientUserAgent(this.version)} ${formatAppInfo(this.appInfo)}`
@@ -504,7 +528,8 @@ export class HttpClient {
       ...this.defaultHeaders,
       ...extra,
     };
-    if (this.apiKey) headers.Authorization = `ApiKey ${this.apiKey}`;
+    const resolvedKey = apiKey ?? this.apiKey;
+    if (resolvedKey) headers.Authorization = `ApiKey ${resolvedKey}`;
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
     if (correlationId) {
       for (const key of Object.keys(headers)) {
@@ -565,11 +590,13 @@ export class HttpClient {
     }
 
     const url = buildUrl(this.baseUrl, path, query);
+    const resolvedApiKey = await this.resolveApiKey();
     const requestHeaders = this.buildHeaders(
       headers,
       idempotencyKey,
       correlationId,
       isRawBody(body),
+      resolvedApiKey,
     );
     const configuredIdempotencyKey = [
       ...Object.entries(this.defaultHeaders),
@@ -745,7 +772,7 @@ export class HttpClient {
           requestId,
           request: { headers: requestHeaders, body },
           response: { headers: responseHeaders, body: responseBody },
-          error: error instanceof Error ? error.message : String(error),
+          error: connectionError.message,
         });
         cleanupAttempt();
         if (timedOut) {
@@ -757,6 +784,11 @@ export class HttpClient {
         throw new FacilPayConnectionError('Network request failed', error);
       }
     }
+
+    // Should be unreachable, but keeps TS happy.
+    throw (lastError instanceof Error
+      ? lastError
+      : new FacilPayConnectionError('Request failed'));
   }
 
   /** Makes a request that resolves to its body and supports `.withResponse()`. */
