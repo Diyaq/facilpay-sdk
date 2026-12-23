@@ -1,5 +1,5 @@
-import type { HttpClient } from '../client';
-import { PagePromise } from '../pagination';
+import type { HttpClient } from '../core/http';
+import { paginate, type PagePromise } from '../core/pagination';
 
 export type PaymentLinkSortBy = 'createdAt' | 'amount' | 'views' | 'completions' | 'updatedAt';
 
@@ -120,11 +120,13 @@ export class PaymentLinksResource {
    * ```
    */
   list(params: ListPaymentLinksParams = {}): PagePromise<PaymentLink> {
-    return new PagePromise<PaymentLink>((page) =>
-      this.http.get<ListPaymentLinksResponse>('/v1/payment-links', {
-        query: { ...params, page },
-        ...options,
-      }),
+    const { page: startPage, ...query } = params as ListPaymentLinksParams & { page?: number };
+    return paginate<PaymentLink>(
+      (page) =>
+        this.http.get<ListPaymentLinksResponse>('/v1/payment-links', {
+          query: { ...query, page },
+        }),
+      startPage ?? 1,
     );
   }
 

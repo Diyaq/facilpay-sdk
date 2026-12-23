@@ -75,6 +75,20 @@ describe('PaymentLinksResource', () => {
     expect(http.get).toHaveBeenCalledTimes(2);
   });
 
+  it('list honours a starting page and continues from there', async () => {
+    http.get
+      .mockResolvedValueOnce({ data: [{ id: 'pl_2' }], total: 3, page: 2, limit: 1 })
+      .mockResolvedValueOnce({ data: [{ id: 'pl_3' }], total: 3, page: 3, limit: 1 });
+    const result = links.list({ page: 2, limit: 1 });
+    const ids: string[] = [];
+    for await (const link of result) {
+      ids.push((link as { id: string }).id);
+    }
+    expect(ids).toEqual(['pl_2', 'pl_3']);
+    expect(http.get).toHaveBeenNthCalledWith(1, '/v1/payment-links', { query: { page: 2, limit: 1 } });
+    expect(http.get).toHaveBeenNthCalledWith(2, '/v1/payment-links', { query: { page: 3, limit: 1 } });
+  });
+
   it('retrieve gets /v1/payment-links/:token', async () => {
     const link = { id: 'pl_1' };
     http.get.mockResolvedValue(link);
