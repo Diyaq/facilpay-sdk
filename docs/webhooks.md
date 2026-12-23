@@ -155,12 +155,12 @@ export default app;
 
 ## Secret Rotation
 
-When rotating webhook secrets, you may have multiple active secrets during the transition period. The SDK supports passing an array of secrets:
+When rotating webhook secrets, keep both the current and previous secrets configured during the transition so deliveries signed with either value verify. `constructEvent()` accepts one secret or an array:
 
 ```ts
 import { constructEvent } from '@facilpay/sdk';
 
-// Support both old and new secrets during rotation
+// Keep both active until all deliveries signed with the previous secret have stopped
 const secrets = [
   process.env.WEBHOOK_SECRET_NEW!,  // Current secret
   process.env.WEBHOOK_SECRET_OLD!,  // Previous secret during transition
@@ -169,7 +169,7 @@ const secrets = [
 const event = await constructEvent(rawBody, signature, secrets);
 ```
 
-The SDK checks each secret in order and accepts the webhook if any secret produces a valid signature.
+The SDK computes and compares against every configured secret without stopping at the first match, and accepts the event if any secret matches. Once the rotation window is over, remove the previous secret.
 
 ## Timestamp Tolerance
 
