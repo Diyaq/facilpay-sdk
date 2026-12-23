@@ -11,19 +11,11 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 
-import {
-  CONTRACT_BUILD_DEFAULTS,
-  FacilPayContractError,
-  resolveBuildOptions,
-  submitSignedTransaction,
-  validateFee,
-  validateTimeoutSeconds,
-  type BuildTransactionOptions,
-  type ContractBuildOptions,
-  type FacilPayNetwork,
-  type SubmitOptions,
-  type SubmitResult,
-} from './payment';
+import { FacilPayContractError, type FacilPayNetwork, type SubmitResult } from './payment';
+import { subscribeToContractEvents } from './events';
+import { ContractSigningError } from './signer';
+import type { ContractSigner, SignAndSubmitOptions } from './signer';
+import type { ContractEvent, ContractEventOptions } from './events';
 
 /**
  * FacilPay refund contract bindings.
@@ -235,11 +227,40 @@ export class RefundContract {
     return decodeRefund(raw);
   }
 
+  // --- Events ---
+
+  /**
+   * Subscribes to decoded contract events via Soroban RPC `getEvents`.
+   */
+  events(options: ContractEventOptions): AsyncGenerator<ContractEvent, void, unknown> {
+    return subscribeToContractEvents(this.server, this.contractId, options);
+  }
+
   // --- Submission ---
 
   /**
-   * Submits a signed transaction and polls until it succeeds, fails, times out,
-   * or is aborted.
+   * Signs an unsigned transaction with a wallet signer and submits it.
+   */
+  async signAndSubmit(
+    tx: Transaction | string,
+    signer: ContractSigner,
+    options?: SignAndSubmitOptions,
+  ): Promise<SubmitResult> {
+    const xdr = typeof tx === 'string' ? tx : tx.toXDR();
+    const networkPassphrase = options?.networkPassphrase ?? this.networkPassphrase;
+    let signedXdr: string;
+    try {
+      signedXdr = await signer.signTransaction(xdr, { networkPassphrase });
+    } catch (err) {
+      throw new ContractSigningError('Wallet failed to sign the transaction', { cause: err });
+    }
+    return this.submit(signedXdr);
+  }
+
+
+  /**
+   * Submits a signed transaction and polls until it succeeds or fails.
+   * Returns the decoded result and the transaction hash.
    */
   async submit(signedXdr: string, options?: SubmitOptions): Promise<SubmitResult> {
     return submitSignedTransaction(this.server, signedXdr, this.networkPassphrase, options);

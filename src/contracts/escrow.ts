@@ -1,30 +1,30 @@
 import {
   Account,
   Address,
+  Contract,
   Keypair,
   Networks,
+  SorobanRpc,
   Transaction,
+  TransactionBuilder,
   nativeToScVal,
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
-import type { SorobanRpc } from '@stellar/stellar-sdk';
-import {
-  CONTRACT_BUILD_DEFAULTS,
-  FacilPayContractError,
-  FACILPAY_CONTRACT_ERRORS,
-  resolveBuildOptions,
-  validateFee,
-  validateTimeoutSeconds,
-  type ContractBuildOptions,
-} from './payment';
+import { FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
 import type { FacilPayNetwork, SubmitResult } from './payment';
+import { subscribeToContractEvents } from './events';
+import { ContractSigningError } from './signer';
+import type { ContractSigner, SignAndSubmitOptions } from './signer';
+import type { ContractEvent, ContractEventOptions } from './events';
 
 export interface EscrowContractOptions extends ContractBuildOptions {
   contractId: string;
   network?: FacilPayNetwork;
   rpcUrl?: string;
   server?: SorobanRpc.Server;
+  /** Optional network passphrase override (defaults derived from `network`). */
+  networkPassphrase?: string;
 }
 
 export interface CreateEscrowParams {
@@ -55,6 +55,13 @@ export interface GetEscrowParams {
   escrowId: string;
 }
 
+const NETWORK_PASSPHRASES: Record<FacilPayNetwork, string> = {
+  mainnet: Networks.PUBLIC,
+  testnet: Networks.TESTNET,
+  futurenet: Networks.FUTURENET,
+  local: Networks.STANDALONE,
+};
+
 const ESCROW_ERRORS: Record<number, string> = {
   1: 'Escrow not found',
   2: 'Escrow already settled',
@@ -63,126 +70,149 @@ const ESCROW_ERRORS: Record<number, string> = {
   5: 'Escrow deadline not reached',
 };
 
-function mapEscrowError(code: number): FacilPayContractError {
-  const message = ESCROW_ERRORS[code] ?? FACILPAY_CONTRACT_ERRORS[code] ?? `Escrow contract error ${code}`;
-  return new FacilPayContractError(code, message);
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export class EscrowContract {
-  private readonly contractId: string;
-  private readonly network: FacilPayNetwork;
+  readonly contractId: string;
+  readonly network: FacilPayNetwork;
+  readonly networkPassphrase: string;
+
   private readonly server: SorobanRpc.Server;
-  private readonly fee: string;
-  private readonly timeoutSeconds: number;
+  private readonly contract: Contract;
 
   constructor(options: EscrowContractOptions) {
     this.contractId = options.contractId;
     this.network = options.network ?? 'testnet';
+    this.networkPassphrase = options.networkPassphrase ?? NETWORK_PASSPHRASES[this.network];
     this.server = options.server ?? new SorobanRpc.Server(options.rpcUrl ?? 'https://soroban-testnet.stellar.org');
-    this.fee = validateFee(options.fee ?? CONTRACT_BUILD_DEFAULTS.fee);
-    this.timeoutSeconds = validateTimeoutSeconds(
-      options.timeoutSeconds ?? CONTRACT_BUILD_DEFAULTS.timeoutSeconds,
-    );
+    this.contract = new Contract(this.contractId);
   }
 
-  private get networkPassphrase(): string {
-    return this.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
+  private toError(raw: string): FacilPayContractError {
+    const match = /Error\((?:Contract, )?(\d+)\)/.exec(raw);
+    const code = match ? Number(match[1]) : undefined;
+    const message = code !== undefined ? (ESCROW_ERRORS[code] ?? FACILPAY_CONTRACT_ERRORS[code] ?? raw) : raw;
+    return new FacilPayContractError(message, code);
   }
 
-  private async build(
-    method: string,
-    args: xdr.ScVal[],
-    signer: string,
-    options?: ContractBuildOptions,
-  ): Promise<Transaction> {
-    const { fee, timeoutSeconds } = resolveBuildOptions(
-      { fee: this.fee, timeoutSeconds: this.timeoutSeconds },
-      options,
-    );
-    const account = await this.server.getAccount(signer);
-    return new TransactionBuilder(new Account(signer, account.sequenceNumber()), {
-      fee,
+  private async buildUnsigned(source: string, method: string, args: xdr.ScVal[]): Promise<Transaction> {
+    const account = await this.server.getAccount(source);
+    return new TransactionBuilder(account, {
+      fee: '100',
       networkPassphrase: this.networkPassphrase,
     })
-      .addOperation(
-        Operation.invokeContractFunction({
-          contract: this.contractId,
-          function: method,
-          args,
-        }),
-      )
-      .setTimeout(timeoutSeconds)
+      .addOperation(this.contract.call(method, ...args))
+      .setTimeout(30)
       .build();
   }
 
-  private async simulate(tx: Transaction): Promise<SorobanRpc.SimulateTransactionResponse> {
+  private async simulate(tx: Transaction): Promise<SorobanRpc.Api.SimulateTransactionResponse> {
     const simulation = await this.server.simulateTransaction(tx);
     if (SorobanRpc.Api.isSimulationError(simulation)) {
-      throw new FacilPayContractError(-1, simulation.error);
+      throw this.toError(simulation.error);
     }
     return simulation;
   }
 
-  private async sign(tx: Transaction, signer: Keypair): Promise<Transaction> {
-    tx.sign(signer);
-    return tx;
-  }
+  private async simulateRead<T>(source: string, method: string, args: xdr.ScVal[]): Promise<T> {
+    const account = new Account(source, '0');
+    const tx = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(this.contract.call(method, ...args))
+      .setTimeout(30)
+      .build();
 
-  private async submit(tx: Transaction): Promise<SubmitResult> {
-    const response = await this.server.sendTransaction(tx);
-    if (response.status === 'ERROR') {
-      throw new FacilPayContractError(-1, 'Transaction submission failed');
+    const response = await this.server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(response)) {
+      throw this.toError(response.error);
     }
-    return { hash: response.hash, status: response.status };
+    const retval = (response as SorobanRpc.Api.SimulateTransactionSuccessResponse).result?.retval;
+    return (retval ? scValToNative(retval) : undefined) as T;
   }
 
-  async create(params: CreateEscrowParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
-    const args = [
+  // --- Unsigned transaction builders (wallet flow) ---
+
+  async buildCreate(params: CreateEscrowParams): Promise<Transaction> {
+    return this.buildUnsigned(params.depositor, 'create', [
       new Address(params.depositor).toScVal(),
       new Address(params.beneficiary).toScVal(),
       new Address(params.arbiter).toScVal(),
       nativeToScVal(params.amount, { type: 'i128' }),
       new Address(params.token).toScVal(),
       nativeToScVal(params.deadline ?? 0, { type: 'u64' }),
-    ];
-    const tx = await this.build('create', args, params.depositor, options);
+    ]);
+  }
+
+  async buildRelease(params: EscrowActionParams): Promise<Transaction> {
+    return this.buildUnsigned(params.signer, 'release', [
+      nativeToScVal(params.escrowId, { type: 'string' }),
+      new Address(params.signer).toScVal(),
+    ]);
+  }
+
+  async buildRefund(params: EscrowActionParams): Promise<Transaction> {
+    return this.buildUnsigned(params.signer, 'refund', [
+      nativeToScVal(params.escrowId, { type: 'string' }),
+      new Address(params.signer).toScVal(),
+    ]);
+  }
+
+  async buildDispute(params: EscrowActionParams): Promise<Transaction> {
+    return this.buildUnsigned(params.signer, 'dispute', [
+      nativeToScVal(params.escrowId, { type: 'string' }),
+      new Address(params.signer).toScVal(),
+    ]);
+  }
+
+  // --- Keypair convenience methods (server-side / tests) ---
+
+  async create(params: CreateEscrowParams, signer: Keypair): Promise<SubmitResult> {
+    const tx = await this.buildCreate(params);
     const prepared = await this.simulate(tx);
     const assembled = SorobanRpc.assembleTransaction(tx, prepared).build();
-    return this.submit(await this.sign(assembled, signer));
+    assembled.sign(signer);
+    return this.submit(assembled.toXDR());
   }
 
-  async release(params: EscrowActionParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
-    return this.invokeAction('release', params, signer, options);
+  async release(params: EscrowActionParams, signer: Keypair): Promise<SubmitResult> {
+    return this.invokeWithKeypair(await this.buildRelease(params), signer);
   }
 
-  async refund(params: EscrowActionParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
-    return this.invokeAction('refund', params, signer, options);
+  async refund(params: EscrowActionParams, signer: Keypair): Promise<SubmitResult> {
+    return this.invokeWithKeypair(await this.buildRefund(params), signer);
   }
 
-  async dispute(params: EscrowActionParams, signer: Keypair, options?: ContractBuildOptions): Promise<SubmitResult> {
-    return this.invokeAction('dispute', params, signer, options);
+  async dispute(params: EscrowActionParams, signer: Keypair): Promise<SubmitResult> {
+    return this.invokeWithKeypair(await this.buildDispute(params), signer);
   }
 
-  private async invokeAction(
-    method: string,
-    params: EscrowActionParams,
-    signer: Keypair,
-    options?: ContractBuildOptions,
-  ): Promise<SubmitResult> {
-    const args = [nativeToScVal(params.escrowId, { type: 'string' }), new Address(params.signer).toScVal()];
-    const tx = await this.build(method, args, params.signer, options);
+  private async invokeWithKeypair(tx: Transaction, signer: Keypair): Promise<SubmitResult> {
     const prepared = await this.simulate(tx);
     const assembled = SorobanRpc.assembleTransaction(tx, prepared).build();
-    return this.submit(await this.sign(assembled, signer));
+    assembled.sign(signer);
+    return this.submit(assembled.toXDR());
   }
+
+  // --- Events ---
+
+  /**
+   * Subscribes to decoded contract events via Soroban RPC `getEvents`.
+   */
+  events(options: ContractEventOptions): AsyncGenerator<ContractEvent, void, unknown> {
+    return subscribeToContractEvents(this.server, this.contractId, options);
+  }
+
+  // --- Read-only ---
 
   async get(params: GetEscrowParams): Promise<Escrow> {
-    const tx = await this.build('get', [nativeToScVal(params.escrowId, { type: 'string' })], this.contractId);
-    const simulation = await this.simulate(tx);
-    if (!SorobanRpc.Api.isSimulationSuccess(simulation) || !simulation.result) {
-      throw new FacilPayContractError(-1, 'Escrow not found');
-    }
-    const raw = scValToNative(simulation.result.retval) as Record<string, unknown>;
+    // Use contract id as simulation source for read calls.
+    const raw = await this.simulateRead<Record<string, unknown>>(this.contractId, 'get', [
+      nativeToScVal(params.escrowId, { type: 'string' }),
+    ]);
     return {
       depositor: String(raw.depositor),
       beneficiary: String(raw.beneficiary),
@@ -191,6 +221,59 @@ export class EscrowContract {
       token: String(raw.token),
       status: raw.status as Escrow['status'],
       deadline: raw.deadline !== undefined ? Number(raw.deadline) : undefined,
+    };
+  }
+
+  // --- Submission ---
+
+  /**
+   * Signs an unsigned transaction with a wallet signer and submits it.
+   */
+  async signAndSubmit(
+    tx: Transaction | string,
+    signer: ContractSigner,
+    options?: SignAndSubmitOptions,
+  ): Promise<SubmitResult> {
+    const xdr = typeof tx === 'string' ? tx : tx.toXDR();
+    const networkPassphrase = options?.networkPassphrase ?? this.networkPassphrase;
+    let signedXdr: string;
+    try {
+      signedXdr = await signer.signTransaction(xdr, { networkPassphrase });
+    } catch (err) {
+      throw new ContractSigningError('Wallet failed to sign the transaction', { cause: err });
+    }
+    return this.submit(signedXdr);
+  }
+
+
+  /**
+   * Submits a signed transaction and polls until it succeeds or fails.
+   * Returns the decoded result and the transaction hash.
+   */
+  async submit(signedXdr: string): Promise<SubmitResult> {
+    const tx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
+    const sent = await this.server.sendTransaction(tx);
+
+    if (sent.status === 'ERROR') {
+      throw this.toError(JSON.stringify(sent.errorResult ?? sent.status));
+    }
+
+    let response = await this.server.getTransaction(sent.hash);
+    while (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+      await sleep(1000);
+      response = await this.server.getTransaction(sent.hash);
+    }
+
+    if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+      throw this.toError(JSON.stringify((response as any).resultXdr ?? response.status));
+    }
+
+    const success = response as SorobanRpc.Api.GetSuccessfulTransactionResponse;
+    const retval = success.returnValue;
+    return {
+      hash: sent.hash,
+      status: 'SUCCESS',
+      result: retval ? scValToNative(retval) : undefined,
     };
   }
 }
