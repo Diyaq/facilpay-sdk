@@ -69,7 +69,19 @@ The contract ID follows the format `C...` (C address). You can obtain it:
 
 ## Building Transactions
 
-The contract methods return **unsigned transactions** that must be signed by the user's wallet (e.g., Freighter, Albedo) before submission.
+Builder methods simulate the transaction and return an **assembled, unsigned transaction** that is ready for the user's wallet (e.g., Freighter, Albedo) to sign.
+
+You can configure the transaction fee and time bounds in the constructor, and override them per call:
+
+```ts
+const contract = new PaymentContract({
+  contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
+  network: 'testnet',
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+  fee: '100',         // optional, stroops (default: '100')
+  timeoutSeconds: 30, // optional (default: 30)
+});
+```
 
 ### Creating a Payment
 
@@ -82,7 +94,7 @@ const contract = new PaymentContract({
   rpcUrl: 'https://soroban-testnet.stellar.org',
 });
 
-// Build an unsigned transaction for the customer
+// Build a prepared, unsigned transaction for the customer
 const createPaymentTx = await contract.createPayment({
   customer: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890', // Customer's Stellar address
   merchant: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567891', // Merchant's Stellar address
@@ -94,6 +106,13 @@ const createPaymentTx = await contract.createPayment({
 // The transaction is now ready for the user's wallet to sign
 const xdr = createPaymentTx.toXDR();
 console.log('Transaction XDR:', xdr);
+```
+
+To build without simulation (for example, to inspect or simulate manually), pass `prepare: false` and call `prepare(tx)` yourself:
+
+```ts
+const unpreparedTx = await contract.createPayment(params, { prepare: false });
+const preparedTx = await contract.prepare(unpreparedTx);
 ```
 
 ### Paying an Installment
@@ -225,6 +244,93 @@ For testing, create accounts on testnet:
 1. Use [Stellar Laboratory](https://laboratory.stellar.org/) to generate a keypair
 2. Fund via [Stellar Testnet Friendbot](https://friendbot.stellar.org)
 3. Or use FacilPay's `fundTestnet()` if you have a test API key
+
+## Wallet Signer
+
+Use `signAndSubmit()` to connect a browser wallet without handling XDR manually.
+The SDK does not depend on any wallet library; pass any object that implements
+`ContractSigner`.
+
+```ts
+import { PaymentContract, type ContractSigner } from '@facilpay/sdk/contracts';
+
+// Freighter adapter (example)
+const freighterSigner: ContractSigner = {
+  async signTransaction(xdr, { networkPassphrase }) {
+    const freighter = (window as any).freighterApi;
+    const { signedTxXdr } = await freighter.signTransaction(xdr, { networkPassphrase });
+    return signedTxXdr;
+  },
+};
+
+const contract = new PaymentContract({
+  contractId: 'CA...',
+  network: 'testnet',
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+});
+
+const tx = await contract.createPayment({
+  customer: customerAddress,
+  merchant: merchantAddress,
+  token: tokenContractId,
+  amount: 100_0000000n,
+});
+
+const result = await contract.signAndSubmit(tx, freighterSigner);
+```
+
+For servers and tests, use the built-in `keypairSigner()` helper:
+
+```ts
+import { keypairSigner } from '@facilpay/sdk/contracts';
+import { Keypair } from '@stellar/stellar-sdk';
+
+const signer = keypairSigner(Keypair.fromSecret(process.env.SIGNER_SECRET!));
+const result = await contract.signAndSubmit(tx, signer);
+```
+
+If the wallet rejects the request, `signAndSubmit()` throws a `ContractSigningError`
+with the original wallet error available as `error.cause`.
+
+## Escrow Contract (Wallet Flow)
+
+`EscrowContract` supports the same unsigned-transaction flow as the other contract bindings.
+
+```ts
+import { EscrowContract } from '@facilpay/sdk/contracts';
+
+const escrow = new EscrowContract({
+  contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
+  network: 'testnet',
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+});
+
+// Build an unsigned transaction for the depositor's wallet to sign
+const tx = await escrow.buildCreate({
+  depositor: depositorAddress,
+  beneficiary: beneficiaryAddress,
+  arbiter: arbiterAddress,
+  amount: 100_0000000n,
+  token: tokenContractId,
+  deadline: 0,
+});
+
+const signedXdr = await wallet.signTransaction(tx.toXDR(), {
+  networkPassphrase: escrow.networkPassphrase,
+});
+const result = await escrow.submit(signedXdr);
+```
+
+Release, refund, and dispute use the same pattern:
+
+```ts
+const releaseTx = await escrow.buildRelease({ escrowId: 'escrow-1', signer: arbiterAddress });
+const refundTx = await escrow.buildRefund({ escrowId: 'escrow-1', signer: arbiterAddress });
+const disputeTx = await escrow.buildDispute({ escrowId: 'escrow-1', signer: depositorAddress });
+```
+
+For server-side or test flows where you hold a `Keypair`, the existing
+`create`, `release`, `refund`, and `dispute` methods still work and sign + submit internally.
 
 ## Common Errors
 

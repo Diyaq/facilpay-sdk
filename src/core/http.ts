@@ -3,7 +3,7 @@ import { detectRuntime, VERSION, clientUserAgent } from './version';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
 
-export type ResponseType = 'json' | 'text' | 'arrayBuffer';
+export type ResponseType = 'json' | 'text' | 'arrayBuffer' | 'stream';
 
 export type QueryValue =
   | string
@@ -552,6 +552,7 @@ export class HttpClient {
   }
 
   private async parseBody(response: Response, responseType: ResponseType): Promise<unknown> {
+    if (responseType === 'stream') return response.body;
     if (responseType === 'arrayBuffer') return response.arrayBuffer();
     if (responseType === 'text') return response.text();
     const text = await response.text();
@@ -560,6 +561,113 @@ export class HttpClient {
       return JSON.parse(text);
     } catch {
       return text;
+    }
+  }
+
+  /**
+   * Sends a request and returns the response body as a stream without buffering it.
+   *
+   * Error responses are read and thrown as {@link FacilPayError}. The timeout
+   * (defaulting to the client timeout) applies until the response headers are
+   * received; after that the timer is cleared so large bodies can be consumed
+   * without being cut off. An explicit `signal` aborts the request/stream at any
+   * time.
+   */
+  async requestStream<TBody = unknown>(
+    options: RequestOptions<TBody>,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const {
+      method = 'GET',
+      path,
+      query,
+      body,
+      headers,
+      idempotencyKey: providedIdempotencyKey,
+      correlationId,
+      signal,
+      timeout = this.timeout,
+    } = options;
+
+    let idempotencyKey: string | undefined;
+    if (providedIdempotencyKey !== undefined) {
+      idempotencyKey = validateIdempotencyKey(providedIdempotencyKey);
+    } else if (method === 'POST') {
+      idempotencyKey = generateIdempotencyKey();
+    }
+
+    const url = buildUrl(this.baseUrl, path, query);
+    const requestHeaders = this.buildHeaders(
+      headers,
+      idempotencyKey,
+      correlationId,
+      isRawBody(body),
+    );
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = timeout > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeout)
+      : undefined;
+    const onExternalAbort = (): void => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const response = await this.fetchImpl(url, {
+        method,
+        headers: requestHeaders,
+        body: serializeBody(body),
+        signal: controller.signal,
+      });
+
+      if (timer) clearTimeout(timer);
+
+      if (!response.ok) {
+        const requestId = response.headers.get('x-request-id') ?? undefined;
+        const responseCorrelationId = response.headers.get('x-correlation-id') ?? undefined;
+        const responseBody = await this.parseBody(response, 'json');
+        throw createApiError(response.status, {
+          body: responseBody,
+          requestId,
+          correlationId: responseCorrelationId,
+          retryAfter: parseRetryAfter(response.headers),
+        });
+      }
+
+      if (!response.body) {
+        throw new FacilPayConnectionError('Streaming response body is not available');
+      }
+
+      // Do not log or consume the response body for streams.
+      this.logRequest('debug', {
+        method,
+        path,
+        query,
+        status: response.status,
+        requestId: response.headers.get('x-request-id') ?? undefined,
+        request: { headers: requestHeaders, body: isRawBody(body) ? '[stream/body]' : body },
+        response: { headers: responseHeadersToObject(response.headers), body: '[stream]' },
+      });
+
+      return response.body as ReadableStream<Uint8Array>;
+    } catch (error) {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+      if (error instanceof FacilPayError) throw error;
+      if (timedOut) {
+        throw new FacilPayConnectionError(`Request timed out after ${timeout}ms`, error);
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new FacilPayConnectionError('Request was aborted', error);
+      }
+      throw new FacilPayConnectionError('Network request failed', error);
+    } finally {
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
     }
   }
 

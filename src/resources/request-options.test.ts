@@ -6,12 +6,21 @@ import { RecurringPaymentsResource } from './recurring-payments';
 import { PaymentLinksResource } from './payment-links';
 import { ApiKeysResource } from './api-keys';
 import { WebhooksResource } from './webhooks';
+import { SettlementsResource } from './settlements';
 import type { ResourceRequestOptions } from './request-options';
 
 function createMockHttp() {
   return {
     request: vi.fn(async () => ({ data: {}, status: 200, headers: new Headers() })),
-  } as unknown as HttpClient & { request: ReturnType<typeof vi.fn> };
+    get: vi.fn(async () => ({ data: [], total: 0, page: 1, limit: 20 })),
+    post: vi.fn(async () => ({})),
+    patch: vi.fn(async () => ({})),
+  } as unknown as HttpClient & {
+    request: ReturnType<typeof vi.fn>;
+    get: ReturnType<typeof vi.fn>;
+    post: ReturnType<typeof vi.fn>;
+    patch: ReturnType<typeof vi.fn>;
+  };
 }
 
 function abortedSignal(): AbortSignal {
@@ -20,40 +29,124 @@ function abortedSignal(): AbortSignal {
   return controller.signal;
 }
 
+const opts: ResourceRequestOptions = {
+  signal: abortedSignal(),
+  timeout: 1000,
+  idempotencyKey: 'idem_1',
+  headers: { 'X-Custom': 'yes' },
+};
+
 describe('resource request options (signal / timeout)', () => {
   it('disputes.create forwards signal, timeout, idempotencyKey and headers', async () => {
     const http = createMockHttp();
     const disputes = new DisputesResource(http);
-    const options: ResourceRequestOptions = {
-      signal: abortedSignal(),
-      timeout: 1000,
-      idempotencyKey: 'dispute-key_1',
-      headers: { 'X-Custom': 'yes' },
-    };
 
-    await disputes.create('pay_123', { reason: 'fraud' }, options);
+    await disputes.create('pay_123', { reason: 'fraud' }, opts);
 
-    expect(http.request).toHaveBeenCalledWith(
+    expect(http.post).toHaveBeenCalledWith(
+      expect.stringContaining('/dispute'),
+      expect.anything(),
       expect.objectContaining({
-        method: 'POST',
-        signal: options.signal,
+        signal: opts.signal,
         timeout: 1000,
-        idempotencyKey: 'dispute-key_1',
+        idempotencyKey: 'idem_1',
         headers: { 'X-Custom': 'yes' },
       }),
     );
   });
 
-  it('recurring-payments.list forwards signal and timeout', async () => {
+  it('disputes.list forwards options to every page request', async () => {
     const http = createMockHttp();
+    const disputes = new DisputesResource(http);
+
+    const page = disputes.list({ status: 'OPENED' }, opts);
+    await page;
+
+    expect(http.get).toHaveBeenCalledWith(
+      '/v1/disputes',
+      expect.objectContaining({
+        signal: opts.signal,
+        timeout: 1000,
+        params: expect.objectContaining({ status: 'OPENED', page: 1, limit: 20 }),
+      }),
+    );
+  });
+
+  it('disputes.retrieve forwards options', async () => {
+    const http = createMockHttp();
+    const disputes = new DisputesResource(http);
+    await disputes.retrieve('dsp_1', opts);
+    expect(http.get).toHaveBeenCalledWith('/v1/disputes/dsp_1', opts);
+  });
+
+  it('disputes.update forwards options', async () => {
+    const http = createMockHttp();
+    const disputes = new DisputesResource(http);
+    await disputes.update('dsp_1', { status: 'UNDER_REVIEW' }, opts);
+    expect(http.patch).toHaveBeenCalledWith('/v1/disputes/dsp_1', { status: 'UNDER_REVIEW' }, opts);
+  });
+
+  it('disputes.uploadEvidence forwards options', async () => {
+    const http = createMockHttp();
+    const disputes = new DisputesResource(http);
+    const form = new FormData();
+    await disputes.uploadEvidence('dsp_1', form, opts);
+    expect(http.post).toHaveBeenCalledWith(
+      '/v1/disputes/dsp_1/evidence',
+      form,
+      expect.objectContaining({ signal: opts.signal, timeout: 1000, idempotencyKey: 'idem_1' }),
+    );
+  });
+
+  it('settlements.list forwards options to every page request', async () => {
+    const http = createMockHttp();
+    const settlements = new SettlementsResource(http);
+    const page = settlements.list({ status: 'PAID' }, opts);
+    await page;
+    expect(http.get).toHaveBeenCalledWith(
+      '/v1/settlements',
+      expect.objectContaining({
+        signal: opts.signal,
+        timeout: 1000,
+        params: expect.objectContaining({ status: 'PAID', page: 1, limit: 20 }),
+      }),
+    );
+  });
+
+  it('recurring-payments.list forwards options to every page request', async () => {
+    const http = createMockHttp();
+    (http.get as any).mockResolvedValue({ data: [], total: 0, limit: 20, offset: 0 });
     const recurring = new RecurringPaymentsResource(http);
     const signal = abortedSignal();
 
-    await recurring.list({ status: 'active' }, { signal, timeout: 500 });
+    const page = recurring.list({ status: 'active' }, { signal, timeout: 500 });
+    await page;
 
-    expect(http.request).toHaveBeenCalledWith(
-      expect.objectContaining({ method: 'GET', signal, timeout: 500 }),
+    expect(http.get).toHaveBeenCalledWith(
+      '/v1/recurring-payments',
+      expect.objectContaining({ signal, timeout: 500, params: expect.objectContaining({ status: 'active' }) }),
     );
+  });
+
+  it('recurring-payments.pause forwards options', async () => {
+    const http = createMockHttp();
+    const recurring = new RecurringPaymentsResource(http);
+    await recurring.pause('rp_1', opts);
+    expect(http.post).toHaveBeenCalledWith('/v1/recurring-payments/rp_1/pause', {}, opts);
+  });
+
+  it('recurring-payments.resume forwards options', async () => {
+    const http = createMockHttp();
+    const recurring = new RecurringPaymentsResource(http);
+    await recurring.resume('rp_1', opts);
+    expect(http.post).toHaveBeenCalledWith('/v1/recurring-payments/rp_1/resume', {}, opts);
+  });
+
+  it('recurring-payments.cancel forwards options', async () => {
+    const http = createMockHttp();
+    const recurring = new RecurringPaymentsResource(http);
+    await recurring.cancel('rp_1', opts);
+    expect(http.post).toHaveBeenCalledWith('/v1/recurring-payments/rp_1/cancel', {}, opts);
   });
 
   it('payment-links.retrieve forwards signal and timeout', async () => {

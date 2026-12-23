@@ -1,5 +1,6 @@
 import type { HttpClient } from '../core/http';
 import type { ResourceRequestOptions } from './request-options';
+import { normalizeDateFilter } from './date-filters';
 
 /**
  * Scope granted to an API key. Mirrors the scopes accepted by the API.
@@ -47,8 +48,8 @@ export interface UpdateApiKeyParams {
 }
 
 export interface ApiKeyUsageParams {
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   interval?: 'hour' | 'day' | 'month';
 }
 
@@ -257,10 +258,17 @@ export class ApiKeysResource {
     params?: ApiKeyUsageParams,
     options?: ResourceRequestOptions,
   ): Promise<ApiKeyUsage> {
+    const query = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.client.request<ApiKeyUsage>({
       method: 'GET',
       path: `/v1/api-keys/${encodeURIComponent(id)}/usage`,
-      query: params ? { ...params } : undefined,
+      query,
       ...options,
     }));
   }
