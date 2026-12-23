@@ -21,15 +21,19 @@ const facilpay = new FacilPay({
 
 | Option            | Type                     | Default                                  | Example                                     |
 | ----------------- | ------------------------ | ---------------------------------------- | ------------------------------------------- |
-| `apiKey`          | `string`                 | `process.env.FACILPAY_API_KEY`           | `'fp_test_abc123'`                          |
+| `apiKey`          | `string \| (() => string \| Promise<string>)` | `process.env.FACILPAY_API_KEY` | `'fp_test_abc123'` |
 | `baseUrl`         | `string`                 | `'https://api.facilpay.io'`              | `'http://localhost:3000'`                   |
 | `version`         | `string`                 | SDK version (e.g. `'0.1.0'`)             | `'0.1.0'`                                   |
 | `timeout`         | `number` (ms)            | `30000`                                  | `10_000`                                    |
 | `maxRetries`      | `number`                 | `2`                                      | `0` (disable retries)                       |
+| `totalTimeout`    | `number` (ms)            | unset (no total budget)                  | `15_000`                                    |
+| `maxConcurrency`  | `number`                 | unset (unlimited)                        | `10`                                        |
+| `tracer`          | OpenTelemetry-like tracer| unset (no tracing)                       | `trace.getTracer('app')`                    |
 | `fetch`           | `typeof fetch`           | `globalThis.fetch`                       | `proxyFetch`                                |
 | `headers`         | `Record<string, string>` | `{}`                                     | `{ 'X-Correlation-Id': 'checkout' }`        |
 | `logger`          | `Logger`                 | `console` when `FACILPAY_LOG=debug`, else none | `console`                             |
 | `checkoutBaseUrl` | `string`                 | `''` (relative links)                    | `'https://pay.facilpay.io'`                 |
+| `appInfo`         | `{ name: string; version?: string; url?: string }` | `undefined` | `{ name: 'my-plugin', version: '1.0.0' }`   |
 
 ### `apiKey`
 
@@ -41,6 +45,14 @@ The key is sent as `Authorization: ApiKey <key>` and is never exposed through
 If `apiKey` is omitted or an empty string, the SDK reads
 `process.env.FACILPAY_API_KEY`. If neither is set, the constructor throws a
 `FacilPayError`.
+
+`apiKey` may also be a function returning `string | Promise<string>` (for
+example, to load from a secret manager or rotate keys). When a provider is
+used, the key is resolved per request and concurrent requests share one
+pending lookup. Every resolved key is validated for the `fp_test_`/`fp_live_`
+prefix. Because the key is unknown at construction time, `environment` and
+`isTestMode` start as `'test'`/`true` and are updated after the first
+successful resolution.
 
 ### `baseUrl`
 
@@ -69,6 +81,45 @@ an `Idempotency-Key` is present. Set `0` to disable retries. It can be
 overridden per call with the `maxRetries` request option. It must be a
 non-negative integer.
 
+### `totalTimeout`
+
+An overall time budget in milliseconds for a single SDK call, covering all
+attempts and the backoff sleeps between them. When the budget is exhausted,
+the last error is thrown. If the next backoff delay would push the request
+past the budget, no retry is started and the last error is thrown instead.
+When unset, there is no total budget (current behaviour). It can be overridden
+per call with the `totalTimeout` request option. It must be a positive,
+finite number.
+
+### `maxConcurrency`
+
+Maximum number of in-flight requests the client will start at once. When the
+limit is reached, additional requests wait in a FIFO queue inside
+`HttpClient`. Aborting a queued request removes it from the queue without
+sending it. A slot is released on success, failure, timeout, or abort. When
+unset, concurrency is unlimited. It must be a positive integer.
+
+### `tracer`
+
+An OpenTelemetry-compatible tracer (structurally typed, no
+`@opentelemetry/api` runtime dependency). When provided, the SDK creates one
+span per SDK call named `facilpay.request` with `facilpay.method`,
+`facilpay.path`, `http.status_code`, `facilpay.attempt_count`, and
+`facilpay.request_id` (when available). Failed calls record the exception and
+set the span status to error. API keys, request bodies, and customer emails
+are never added as span attributes. When unset, there is no tracing behavior
+change.
+
+```ts
+import { trace } from '@opentelemetry/api';
+import { FacilPay } from '@facilpay/sdk';
+
+const facilpay = new FacilPay({
+  apiKey: process.env.FACILPAY_API_KEY!,
+  tracer: trace.getTracer('facilpay-sdk'),
+});
+```
+
 ### `fetch`
 
 The `fetch` implementation used for every request. Defaults to the runtime's
@@ -93,6 +144,27 @@ before they reach the logger.
 The base URL for hosted payment-link checkout pages, used by
 `facilpay.paymentLinks.checkoutUrl()`. Defaults to `''`, which produces
 relative links.
+
+### `appInfo`
+
+Identifies a plugin or integration built on top of the SDK. When set, the value
+is appended to the `User-Agent` and `X-FacilPay-Client` headers sent with every
+request (for example `facilpay-sdk-js/0.1.0 (node) my-plugin/1.0.0`).
+
+```ts
+const facilpay = new FacilPay({
+  apiKey: 'fp_test_...',
+  appInfo: {
+    name: 'my-plugin',
+    version: '1.0.0',
+    url: 'https://example.com/my-plugin',
+  },
+});
+```
+
+`name` is required. `version` and `url` are optional. Values that would produce
+invalid HTTP headers (such as line breaks) are rejected with a `FacilPayError`.
+The value is preserved by `facilpay.withOptions()`.
 
 ## Environment variables
 

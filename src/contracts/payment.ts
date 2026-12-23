@@ -23,7 +23,19 @@ import {
 
 export type FacilPayNetwork = 'mainnet' | 'testnet' | 'futurenet' | 'local';
 
-export interface PaymentContractOptions {
+export interface ContractBuildOptions {
+  /** Transaction fee in stroops. Defaults to '100'. */
+  fee?: string;
+  /** Transaction timeout in seconds. Defaults to 30. */
+  timeoutSeconds?: number;
+}
+
+export interface BuildTransactionOptions extends ContractBuildOptions {
+  /** When false, skip simulation and return the unprepared transaction. Defaults to true. */
+  prepare?: boolean;
+}
+
+export interface PaymentContractOptions extends ContractBuildOptions {
   /** Deployed payment contract id (C...). */
   contractId: string;
   /** Target network. */
@@ -70,177 +82,19 @@ export interface SubmitResult {
   result?: unknown;
 }
 
-/** Options for subscribing to contract events. */
-export interface ContractEventsOptions {
-  /** Ledger to start streaming from (inclusive). */
-  startLedger: number;
-  /** Optional topic filter (e.g. `['payment', 'created']`). */
-  topics?: string[];
-  /** Optional abort signal to stop the iterator. */
-  signal?: AbortSignal;
-  /** Base backoff in ms between polls (defaults to 1000). */
-  pollIntervalMs?: number;
-  /** Maximum backoff in ms (defaults to 30000). */
-  maxPollIntervalMs?: number;
-}
+export type { ContractEvent, ContractEventOptions, ContractEventsOptions } from './events';
+import { ContractSigningError } from './signer';
+import type { ContractSigner, SignAndSubmitOptions } from './signer';
+export { subscribeToContractEvents } from './events';
+import { subscribeToContractEvents } from './events';
+import type { ContractEvent, ContractEventOptions } from './events';
 
-/** A decoded, typed contract event. */
-export interface ContractEvent<T = unknown> {
-  /** Event id, usable as a pagination cursor. */
-  id: string;
-  /** Ledger the event was emitted in. */
-  ledger: number;
-  /** Contract that emitted the event. */
-  contractId: string;
-  /** Event topics, decoded to native values. */
-  topics: unknown[];
-  /** Event payload, decoded to a native value. */
-  value: T;
-  /** Whether the transaction that emitted the event succeeded. */
-  inSuccessfulContractCall: boolean;
-}
-
-/** Contract error codes mapped to readable names. */
-export const FACILPAY_CONTRACT_ERRORS: Record<number, string> = {
-  1: 'Unauthorized',
-  2: 'PaymentNotFound',
-  3: 'PaymentAlreadyCompleted',
-  4: 'PaymentExpired',
-  5: 'InvalidAmount',
-  6: 'TokenNotAllowed',
-  7: 'InsufficientBalance',
-  8: 'InvalidStatus',
-  9: 'RefundNotAllowed',
-  10: 'InstallmentNotDue',
-};
-
-/** Error thrown for contract failures, with a readable name. */
-export class FacilPayContractError extends Error {
-  readonly code?: number;
-  override readonly name: string;
-
-  constructor(message: string, code?: number) {
-    super(message);
-    this.code = code;
-    this.name =
-      code !== undefined
-        ? (FACILPAY_CONTRACT_ERRORS[code] ?? 'FacilPayContractError')
-        : 'FacilPayContractError';
-  }
-}
-
-const NETWORK_PASSPHRASES: Record<FacilPayNetwork, string> = {
-  mainnet: Networks.PUBLIC,
-  testnet: Networks.TESTNET,
-  futurenet: Networks.FUTURENET,
-  local: Networks.STANDALONE,
-};
-
-function toI128(value: bigint): xdr.ScVal {
-  return nativeToScVal(value, { type: 'i128' });
-}
-
-function decodePayment(raw: unknown): Payment {
-  const value = raw as Record<string, unknown>;
-  return {
-    id: BigInt(value.id as bigint),
-    customer: String(value.customer),
-    merchant: String(value.merchant),
-    token: String(value.token),
-    amount: BigInt(value.amount as bigint),
-    status: String(value.status),
-    createdAt: BigInt(value.created_at as bigint),
-    expiresAt: BigInt(value.expires_at as bigint),
-  };
-}
-
-function decodeEvent(raw: SorobanRpc.Api.EventResponse): ContractEvent {
-  return {
-    id: raw.id,
-    ledger: raw.ledger,
-    contractId: raw.contractId,
-    topics: (raw.topic ?? []).map((t) => scValToNative(t)),
-    value: scValToNative(raw.value),
-    inSuccessfulContractCall: raw.inSuccessfulContractCall,
-  };
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * Shared helper that polls Soroban RPC `getEvents` and yields decoded events.
- *
- * Usable by the payment, escrow and refund contract bindings. Handles cursor
- * pagination, exponential backoff between polls, and `AbortSignal` cancellation.
- */
-export async function* streamContractEvents(
-  server: SorobanRpc.Server,
-  contractId: string,
-  options: ContractEventsOptions,
-): AsyncGenerator<ContractEvent, void, unknown> {
-  const { startLedger, topics, signal } = options;
-  const baseInterval = options.pollIntervalMs ?? 1000;
-  const maxInterval = options.maxPollIntervalMs ?? 30000;
-
-  let cursor: string | undefined;
-  let backoff = baseInterval;
-
-  while (!signal?.aborted) {
-    let response: SorobanRpc.Api.GetEventsResponse;
-    try {
-      response = await server.getEvents({
-        startLedger: cursor ? undefined : startLedger,
-        cursor,
-        filters: [
-          {
-            type: 'contract',
-            contractIds: [contractId],
-            ...(topics && topics.length > 0
-              ? { topics: [topics.map((t) => nativeToScVal(t, { type: 'symbol' }).toXDR('base64'))] }
-              : {}),
-          },
-        ],
-        limit: 100,
-      });
-      backoff = baseInterval;
-    } catch (err) {
-      if (signal?.aborted) return;
-      await sleep(backoff, signal);
-      backoff = Math.min(backoff * 2, maxInterval);
-      continue;
-    }
-
-    for (const event of response.events ?? []) {
-      if (signal?.aborted) return;
-      yield decodeEvent(event);
-    }
-
-    if (response.cursor) {
-      cursor = response.cursor;
-    }
-
-    if (signal?.aborted) return;
-    await sleep(baseInterval, signal);
-  }
-}
-
-/**
+ * Ergonomic wrapper around the FacilPay payment contract./**
  * Ergonomic wrapper around the FacilPay payment contract.
  *
  * Customer-facing methods return an unsigned, assembled transaction for the
@@ -251,6 +105,8 @@ export class PaymentContract {
   readonly network: FacilPayNetwork;
   readonly rpcUrl: string;
   readonly networkPassphrase: string;
+  readonly fee: string;
+  readonly timeoutSeconds: number;
 
   private readonly server: SorobanRpc.Server;
   private readonly contract: Contract;
@@ -260,6 +116,8 @@ export class PaymentContract {
     this.network = options.network;
     this.rpcUrl = options.rpcUrl;
     this.networkPassphrase = options.networkPassphrase ?? NETWORK_PASSPHRASES[options.network];
+    this.fee = validateFee(options.fee ?? DEFAULT_FEE);
+    this.timeoutSeconds = validateTimeoutSeconds(options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
     this.server = new SorobanRpc.Server(this.rpcUrl);
     this.contract = new Contract(this.contractId);
   }
@@ -269,14 +127,19 @@ export class PaymentContract {
     source: string,
     method: string,
     args: xdr.ScVal[],
+    options?: ContractBuildOptions,
   ): Promise<Transaction> {
+    const { fee, timeoutSeconds } = resolveBuildOptions(
+      { fee: this.fee, timeoutSeconds: this.timeoutSeconds },
+      options,
+    );
     const account = await this.server.getAccount(source);
     return new TransactionBuilder(account, {
-      fee: '100',
+      fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(timeoutSeconds)
       .build();
   }
 
@@ -284,11 +147,11 @@ export class PaymentContract {
   private async simulate<T>(source: string, method: string, args: xdr.ScVal[]): Promise<T> {
     const account = new Account(source, '0');
     const tx = new TransactionBuilder(account, {
-      fee: '100',
+      fee: this.fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(this.timeoutSeconds)
       .build();
 
     const response = await this.server.simulateTransaction(tx);
@@ -299,37 +162,51 @@ export class PaymentContract {
     return (retval ? scValToNative(retval) : undefined) as T;
   }
 
+  /**
+   * Simulates a built transaction and returns the assembled, ready-to-sign transaction.
+   */
+  async prepare(tx: Transaction): Promise<Transaction> {
+    const response = await this.server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(response)) {
+      throw this.toError(response.error);
+    }
+    return SorobanRpc.assembleTransaction(tx, response).build();
+  }
+
   private toError(raw: string): FacilPayContractError {
-    const match = /Error\((?:Contract, )?(\d+)\)/.exec(raw);
+    const match = /Error\((?:Contract, )?#?(\d+)\)/.exec(raw);
     const code = match ? Number(match[1]) : undefined;
     return new FacilPayContractError(raw, code);
   }
 
   // --- Customer-facing (unsigned) methods ---
 
-  async createPayment(params: CreatePaymentParams): Promise<Transaction> {
-    return this.buildUnsigned(params.customer, 'create_payment', [
+  async createPayment(params: CreatePaymentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.customer, 'create_payment', [
       new Address(params.customer).toScVal(),
       new Address(params.merchant).toScVal(),
       new Address(params.token).toScVal(),
       toI128(params.amount),
       nativeToScVal(params.expiresAt ?? 0n, { type: 'u64' }),
-    ]);
+    ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async payInstallment(params: PayInstallmentParams): Promise<Transaction> {
-    return this.buildUnsigned(params.payer, 'pay_installment', [
+  async payInstallment(params: PayInstallmentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.payer, 'pay_installment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.payer).toScVal(),
       toI128(params.amount),
-    ]);
+    ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async cancelPayment(params: CancelPaymentParams): Promise<Transaction> {
-    return this.buildUnsigned(params.caller, 'cancel_payment', [
+  async cancelPayment(params: CancelPaymentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.caller, 'cancel_payment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.caller).toScVal(),
-    ]);
+    ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
   // --- Read-only methods ---
@@ -374,40 +251,37 @@ export class PaymentContract {
    * Returns an async iterator that polls with cursor handling and backoff.
    * Pass an `AbortSignal` to stop the subscription.
    */
-  events(options: ContractEventsOptions): AsyncGenerator<ContractEvent, void, unknown> {
-    return streamContractEvents(this.server, this.contractId, options);
+  events(options: ContractEventOptions): AsyncGenerator<ContractEvent, void, unknown> {
+    return subscribeToContractEvents(this.server, this.contractId, options);
   }
 
   // --- Submission ---
 
   /**
+   * Signs an unsigned transaction with a wallet signer and submits it.
+   */
+  async signAndSubmit(
+    tx: Transaction | string,
+    signer: ContractSigner,
+    options?: SignAndSubmitOptions,
+  ): Promise<SubmitResult> {
+    const xdr = typeof tx === 'string' ? tx : tx.toXDR();
+    const networkPassphrase = options?.networkPassphrase ?? this.networkPassphrase;
+    let signedXdr: string;
+    try {
+      signedXdr = await signer.signTransaction(xdr, { networkPassphrase });
+    } catch (err) {
+      throw new ContractSigningError('Wallet failed to sign the transaction', { cause: err });
+    }
+    return this.submit(signedXdr);
+  }
+
+
+  /**
    * Submits a signed transaction and polls until it succeeds or fails.
    * Returns the decoded result and the transaction hash.
    */
-  async submit(signedXdr: string): Promise<SubmitResult> {
-    const tx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
-    const sent = await this.server.sendTransaction(tx);
-
-    if (sent.status === 'ERROR') {
-      throw this.toError(JSON.stringify(sent.errorResult ?? sent.status));
-    }
-
-    let response = await this.server.getTransaction(sent.hash);
-    while (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
-      await sleep(1000);
-      response = await this.server.getTransaction(sent.hash);
-    }
-
-    if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-      throw this.toError(JSON.stringify(response.resultXdr ?? response.status));
-    }
-
-    const success = response as SorobanRpc.Api.GetSuccessfulTransactionResponse;
-    const retval = success.returnValue;
-    return {
-      hash: sent.hash,
-      status: 'SUCCESS',
-      result: retval ? scValToNative(retval) : undefined,
-    };
+  async submit(signedXdr: string, options?: SubmitOptions): Promise<SubmitResult> {
+    return submitSignedTransaction(this.server, signedXdr, this.networkPassphrase, options);
   }
 }

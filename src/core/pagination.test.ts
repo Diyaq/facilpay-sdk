@@ -64,6 +64,103 @@ describe('paginate', () => {
   });
 });
 
+  it('starts from a requested page and continues from there', async () => {
+    const seen: string[] = [];
+    for await (const widget of paginate<Widget>(fetchWidgets, 2)) {
+      seen.push(widget.id);
+    }
+    expect(seen).toEqual(['w_3', 'w_4', 'w_5']);
+  });
+
+  it('awaits the requested starting page', async () => {
+    const page = await paginate<Widget>(fetchWidgets, 2);
+    expect(page.data.map((w) => w.id)).toEqual(['w_3', 'w_4']);
+    expect(page.page).toBe(2);
+  });
+
+  it('throws for a non-integer starting page', () => {
+    expect(() => paginate<Widget>(fetchWidgets, 1.5)).toThrow('Page must be a positive integer (>= 1).');
+  });
+
+  it('throws for a starting page below 1', () => {
+    expect(() => paginate<Widget>(fetchWidgets, 0)).toThrow('Page must be a positive integer (>= 1).');
+  });
+
+  describe('pages()', () => {
+    it('iterates one page', async () => {
+      const calls: number[] = [];
+      const fetcher = async (page: number) => {
+        calls.push(page);
+        return { data: [{ id: 'only' }], total: 1, page, limit: 10 };
+      };
+      const pages: string[][] = [];
+      for await (const p of paginate<Widget>(fetcher).pages()) {
+        pages.push(p.data.map((w) => w.id));
+      }
+      expect(pages).toEqual([['only']]);
+      expect(calls).toEqual([1]);
+    });
+
+    it('iterates several pages', async () => {
+      const calls: number[] = [];
+      const fetcher = (page: number) => {
+        calls.push(page);
+        return fetchWidgets(page);
+      };
+      const pages: string[][] = [];
+      for await (const p of paginate<Widget>(fetcher).pages()) {
+        pages.push(p.data.map((w) => w.id));
+      }
+      expect(pages).toEqual([['w_1', 'w_2'], ['w_3', 'w_4'], ['w_5']]);
+      expect(calls).toEqual([1, 2, 3]);
+    });
+
+    it('handles an empty list', async () => {
+      const calls: number[] = [];
+      const fetcher = async (page: number) => {
+        calls.push(page);
+        return { data: [] as Widget[], total: 0, page, limit: 10 };
+      };
+      const pages: string[][] = [];
+      for await (const p of paginate<Widget>(fetcher).pages()) {
+        pages.push(p.data.map((w) => w.id));
+      }
+      expect(pages).toEqual([[]]);
+      expect(calls).toEqual([1]);
+    });
+
+    it('does not fetch the next page after an early break', async () => {
+      const calls: number[] = [];
+      const fetcher = (page: number) => {
+        calls.push(page);
+        return fetchWidgets(page);
+      };
+      for await (const p of paginate<Widget>(fetcher).pages()) {
+        expect(p.data[0]?.id).toBe('w_1');
+        break;
+      }
+      expect(calls).toEqual([1]);
+    });
+
+    it('does not request the first page twice', async () => {
+      const calls: number[] = [];
+      const fetcher = (page: number) => {
+        calls.push(page);
+        return fetchWidgets(page);
+      };
+      const pager = paginate<Widget>(fetcher);
+      const pages: number[] = [];
+      for await (const p of pager.pages()) {
+        pages.push(p.page);
+      }
+      // awaiting the same pager again should not refetch
+      const first = await pager;
+      expect(first.page).toBe(1);
+      expect(calls).toEqual([1, 2, 3]);
+    });
+  });
+});
+
 describe('HttpClient.getPage', () => {
   it('iterates every page of a list endpoint', async () => {
     const httpClient = new HttpClient({ baseUrl: 'https://api.test' });
@@ -72,5 +169,14 @@ describe('HttpClient.getPage', () => {
       seen.push(widget.id);
     }
     expect(seen).toEqual(['w_1', 'w_2', 'w_3', 'w_4', 'w_5']);
+  });
+
+  it('passes the caller page through as the starting page', async () => {
+    const httpClient = new HttpClient({ baseUrl: 'https://api.test' });
+    const seen: string[] = [];
+    for await (const widget of httpClient.getPage<Widget>('/v1/widgets', { page: 2, limit: 2 })) {
+      seen.push(widget.id);
+    }
+    expect(seen).toEqual(['w_3', 'w_4', 'w_5']);
   });
 });

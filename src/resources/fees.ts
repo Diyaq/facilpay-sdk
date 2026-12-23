@@ -1,4 +1,4 @@
-import type { HttpClient } from '../core/http';
+import type { HttpClient, ResponsePromise } from '../core/http';
 import type { ResourceRequestOptions } from './request-options';
 
 /**
@@ -44,7 +44,7 @@ export class FeesResource {
    *
    * `GET /v1/merchants/me/fees`
    */
-  retrieve(options?: ResourceRequestOptions): Promise<FeeConfiguration> {
+  retrieve(options?: ResourceRequestOptions): ResponsePromise<FeeConfiguration> {
     return this.http.get<FeeConfiguration>('/v1/merchants/me/fees', options);
   }
 
@@ -59,7 +59,7 @@ export class FeesResource {
   calculate(
     params: CalculateFeesParams,
     options?: ResourceRequestOptions,
-  ): Promise<FeeCalculation> {
+  ): ResponsePromise<FeeCalculation> {
     return this.http.post<FeeCalculation>('/v1/merchants/me/fees/calculate', params, options);
   }
 }

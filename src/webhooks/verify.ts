@@ -121,10 +121,7 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  let diff = 0;
+  let diff = a.length ^ b.length;
   for (let i = 0; i < a.length; i++) {
     diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
   }

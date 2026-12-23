@@ -1,9 +1,10 @@
-import { FacilPayConnectionError, FacilPayError, createApiError } from './errors';
+import { FacilPayConnectionError, FacilPayError, FacilPayTimeoutError, FacilPayAbortError, createApiError } from './errors';
 import { detectRuntime, VERSION, clientUserAgent } from './version';
+import { redactForLog } from './redaction';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
 
-export type ResponseType = 'json' | 'text' | 'arrayBuffer';
+export type ResponseType = 'json' | 'text' | 'arrayBuffer' | 'stream';
 
 export type QueryValue =
   | string
@@ -15,6 +16,18 @@ export type QueryValue =
   | Array<string | number | boolean | Date | null | undefined>;
 
 export type QueryParams = Record<string, QueryValue>;
+
+/** Retry settings; omitted values inherit the defaults or client policy. */
+export interface RetryOptions {
+  /** Maximum number of retry attempts after the initial request. */
+  maxRetries?: number;
+  /** Base delay in milliseconds for exponential backoff. */
+  baseDelay?: number;
+  /** Maximum backoff or `Retry-After` delay in milliseconds. */
+  maxDelay?: number;
+  /** Overrides the default retry decision for failed requests. */
+  retryOn?: (error: unknown, attempt: number) => boolean;
+}
 
 export interface RequestOptions<TBody = unknown> {
   method?: HttpMethod;
@@ -28,9 +41,20 @@ export interface RequestOptions<TBody = unknown> {
   responseType?: ResponseType;
   timeout?: number;
   /**
-   * Maximum retries for this request. Overrides the client-level `maxRetries`.
+   * Retry policy for this request. Specified values override the client policy.
+   */
+  retry?: RetryOptions;
+  /** Observes each HTTP response, including responses that will be retried. */
+  onResponse?: OnResponse;
+  /**
+   * Maximum retries for this request. Shorthand for `retry.maxRetries`.
    */
   maxRetries?: number;
+  /**
+   * Overall time budget (ms) for the whole request, including all attempts
+   * and backoff sleeps. When exceeded, the last error is thrown.
+   */
+  totalTimeout?: number;
 }
 
 /**
@@ -58,23 +82,41 @@ export interface Logger {
   error?: (...args: (string | object)[]) => unknown;
 }
 
+export interface AppInfo {
+  name: string;
+  version?: string;
+  url?: string;
+}
+
 export interface HttpClientOptions {
   baseUrl?: string;
   apiKey?: string;
+  /**
+   * Function that returns an API key per request. When set, the key is
+   * resolved for each request and concurrent lookups share one pending call.
+   */
+  apiKeyProvider?: () => string | Promise<string>;
+  /** Internal hook invoked when a provider key is resolved. */
+  onApiKeyResolved?: (key: string) => void;
   version?: string;
   timeout?: number;
   fetch?: typeof fetch;
   headers?: Record<string, string>;
   logger?: Logger;
   /**
-   * Maximum automatic retries for failed requests. Defaults to 2.
+   * Maximum automatic retries for failed requests. Defaults to 2. This
+   * shorthand is overridden by `retry.maxRetries` when both are supplied.
    *
    * Retries apply to network errors, timeouts, `408`, `429`, `5xx` and `409`
    * lock-timeout conflicts. Non-idempotent requests (`POST`/`PUT`/`PATCH`/
    * `DELETE`) are only retried when an `Idempotency-Key` is present.
    */
   maxRetries?: number;
+  /** Identifies a plugin/integration built on top of the SDK. */
+  appInfo?: AppInfo;
 }
+
+export type OnResponse = (response: HttpResponse<unknown>) => void | Promise<void>;
 
 export interface HttpResponse<T> {
   data: T;
@@ -82,6 +124,69 @@ export interface HttpResponse<T> {
   headers: Headers;
   requestId?: string;
   correlationId?: string;
+  rateLimit?: RateLimitInfo;
+}
+
+/** Result of calling `.withResponse()` on an SDK resource-call promise. */
+export interface WithResponse<T, TResponse = T> {
+  data: T;
+  response: HttpResponse<TResponse>;
+}
+
+/** A normal promise of resource data with access to its HTTP response. */
+export interface ResponsePromise<T, TResponse = T> extends Promise<T> {
+  withResponse(): Promise<WithResponse<T, TResponse>>;
+}
+
+export function responsePromiseFrom<T, TResponse = T>(
+  data: Promise<T>,
+  response: Promise<HttpResponse<TResponse>> | (() => Promise<HttpResponse<TResponse>>),
+): ResponsePromise<T, TResponse> {
+  return Object.assign(data, {
+    withResponse: (): Promise<WithResponse<T, TResponse>> => {
+      const responsePromise = typeof response === 'function' ? response() : response;
+      return Promise.all([data, responsePromise]).then(([result, httpResponse]) => ({
+          data: result,
+          response: httpResponse,
+        }));
+    },
+  });
+}
+
+export function createResponsePromise<T>(request: Promise<HttpResponse<T>>): ResponsePromise<T, T> {
+  return responsePromiseFrom(
+    request.then((response) => response.data),
+    request,
+  );
+}
+
+export function mapResponsePromise<T, U>(
+  request: ResponsePromise<T, T>,
+  map: (data: T) => U,
+): ResponsePromise<U, U> {
+  const data = request.then(map);
+  return responsePromiseFrom(data, () =>
+    request.withResponse().then(({ response: original }) => ({
+      ...original,
+      data: map(original.data),
+    })),
+  );
+}
+
+/** Parses the standard numeric X-RateLimit headers, ignoring missing or invalid values. */
+export function parseRateLimitHeaders(headers: Headers): RateLimitInfo | undefined {
+  const rateLimit: RateLimitInfo = {};
+  for (const [header, key] of [
+    ['x-ratelimit-limit', 'limit'],
+    ['x-ratelimit-remaining', 'remaining'],
+    ['x-ratelimit-reset', 'reset'],
+  ] as const) {
+    const raw = headers.get(header);
+    if (raw === null || raw.trim() === '') continue;
+    const value = Number(raw);
+    if (Number.isFinite(value) && value >= 0) rateLimit[key] = value;
+  }
+  return Object.keys(rateLimit).length > 0 ? rateLimit : undefined;
 }
 
 export const DEFAULT_BASE_URL = 'https://api.facilpay.io';
@@ -89,6 +194,56 @@ const DEFAULT_TIMEOUT = 30_000;
 const DEFAULT_MAX_RETRIES = 2;
 const INITIAL_RETRY_DELAY_MS = 250;
 const MAX_RETRY_DELAY_MS = 5_000;
+
+/**
+ * Validate retry options shared by HttpClient and FacilPay constructors.
+ */
+export function validateRetryOptions(maxRetries: unknown, retry: unknown): void {
+  if (
+    maxRetries !== undefined &&
+    (typeof maxRetries !== 'number' || !Number.isInteger(maxRetries) || maxRetries < 0)
+  ) {
+    throw new FacilPayError(
+      `Invalid \`maxRetries\` option: expected a non-negative integer, received ${String(maxRetries)}.`,
+    );
+  }
+  if (retry === undefined) return;
+  if (retry === null || typeof retry !== 'object' || Array.isArray(retry)) {
+    throw new FacilPayError('Invalid `retry` option: expected an object.');
+  }
+
+  const policy = retry as Record<string, unknown>;
+  if (
+    policy.maxRetries !== undefined &&
+    (typeof policy.maxRetries !== 'number' ||
+      !Number.isInteger(policy.maxRetries) ||
+      policy.maxRetries < 0)
+  ) {
+    throw new FacilPayError(
+      `Invalid \`retry.maxRetries\` option: expected a non-negative integer, received ${String(policy.maxRetries)}.`,
+    );
+  }
+  for (const key of ['baseDelay', 'maxDelay'] as const) {
+    const delay = policy[key];
+    if (
+      delay !== undefined &&
+      (typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0)
+    ) {
+      throw new FacilPayError(
+        `Invalid \`retry.${key}\` option: expected a non-negative finite number, received ${String(delay)}.`,
+      );
+    }
+  }
+  if (policy.retryOn !== undefined && typeof policy.retryOn !== 'function') {
+    throw new FacilPayError('Invalid `retry.retryOn` option: expected a function.');
+  }
+}
+
+function validateOnResponse(onResponse: unknown): void {
+  if (onResponse !== undefined && typeof onResponse !== 'function') {
+    throw new FacilPayError('Invalid `onResponse` option: expected a function.');
+  }
+}
 
 function stripTrailingSlashes(url: string): string {
   return url.replace(/\/+$/, '');
@@ -99,29 +254,6 @@ function serializeQueryValue(value: Exclude<QueryValue, undefined>): string {
   return String(value);
 }
 
-const REDACTED = '[REDACTED]';
-const EMAIL_PATTERN = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
-const TOKEN_PATTERN = /\b(?:whsec_[A-Z0-9_-]+|fp_(?:live|test)_[A-Z0-9_-]+)\b/gi;
-const SENSITIVE_KEY_PATTERN = /authorization|x-api-key|secret/i;
-
-function redactString(value: string): string {
-  return value.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]').replace(TOKEN_PATTERN, REDACTED);
-}
-
-function redactForLog(value: unknown, key?: string): unknown {
-  if (key && SENSITIVE_KEY_PATTERN.test(key)) return REDACTED;
-  if (typeof value === 'string') return redactString(value);
-  if (Array.isArray(value)) return value.map((item) => redactForLog(item));
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([childKey, childValue]) => [
-        childKey,
-        redactForLog(childValue, childKey),
-      ]),
-    );
-  }
-  return value;
-}
 
 /**
  * Whether a request body must be sent as-is rather than JSON-encoded.
@@ -133,6 +265,29 @@ export function isRawBody(body: unknown): body is FormData | Blob {
     (typeof FormData !== 'undefined' && body instanceof FormData) ||
     (typeof Blob !== 'undefined' && body instanceof Blob)
   );
+}
+
+function hasInvalidHeaderValue(value: string): boolean {
+  return /[\r\n]/.test(value);
+}
+
+export function validateAppInfo(appInfo: AppInfo): void {
+  if (typeof appInfo.name !== 'string' || appInfo.name.trim().length === 0 || hasInvalidHeaderValue(appInfo.name)) {
+    throw new FacilPayError('Invalid `appInfo.name`: expected a non-empty string without line breaks.');
+  }
+  if (appInfo.version !== undefined && (typeof appInfo.version !== 'string' || appInfo.version.length === 0 || hasInvalidHeaderValue(appInfo.version))) {
+    throw new FacilPayError('Invalid `appInfo.version`: expected a string without line breaks.');
+  }
+  if (appInfo.url !== undefined && (typeof appInfo.url !== 'string' || appInfo.url.length === 0 || hasInvalidHeaderValue(appInfo.url))) {
+    throw new FacilPayError('Invalid `appInfo.url`: expected a string without line breaks.');
+  }
+}
+
+export function formatAppInfo(appInfo: AppInfo): string {
+  let out = appInfo.name.trim();
+  if (appInfo.version) out += `/${appInfo.version.trim()}`;
+  if (appInfo.url) out += ` (${appInfo.url.trim()})`;
+  return out;
 }
 
 function serializeBody(body: unknown): BodyInit | undefined {
@@ -149,18 +304,32 @@ function getEnvironmentLogger(): Logger | undefined {
   return console;
 }
 
+function extractErrorDetails(body: unknown): string[] {
+  if (body !== null && typeof body === 'object') {
+    const message = (body as { message?: unknown }).message;
+    if (Array.isArray(message)) {
+      return message.filter((m): m is string => typeof m === 'string');
+    }
+  }
+  return [];
+}
+
 /**
  * Resolve the message for a failed response, preferring the API's own
  * `message` field when the body carries one.
  */
 function extractErrorMessage(body: unknown, status: number): string {
   if (typeof body === 'string' && body.length > 0) {
-    return body;
+    return `Request failed with status ${status}: ${body}`;
   }
   if (body !== null && typeof body === 'object') {
     const message = (body as { message?: unknown }).message;
     if (typeof message === 'string' && message.length > 0) {
-      return message;
+      return `Request failed with status ${status}: ${message}`;
+    }
+    if (Array.isArray(message)) {
+      const parts = message.filter((m): m is string => typeof m === 'string');
+      if (parts.length > 0) return parts.join('; ');
     }
   }
   return `Request failed with status ${status}`;
@@ -172,13 +341,6 @@ function responseHeadersToObject(headers: Headers): Record<string, string> {
     result[key] = value;
   });
   return result;
-}
-
-function parseRetryAfter(headers: Headers): number | undefined {
-  const raw = headers.get('retry-after');
-  if (raw === null) return undefined;
-  const seconds = Number(raw);
-  return Number.isFinite(seconds) ? seconds : undefined;
 }
 
 export function serializeQuery(query?: QueryParams): string {
@@ -234,12 +396,30 @@ export function parseRetryAfterMs(value: string | null | undefined): number | un
  * jitter, capped at `MAX_RETRY_DELAY_MS`. A server-provided `Retry-After`
  * delay is honored (capped) instead of the computed backoff.
  */
-export function getRetryDelayMs(failedAttempt: number, retryAfterMs?: number): number {
+export function getRetryDelayMs(
+  failedAttempt: number,
+  retryAfterMs?: number,
+  baseDelayMs = INITIAL_RETRY_DELAY_MS,
+  maxDelayMs = MAX_RETRY_DELAY_MS,
+): number {
   if (retryAfterMs !== undefined) {
-    return Math.min(Math.max(0, retryAfterMs), MAX_RETRY_DELAY_MS);
+    return Math.min(Math.max(0, retryAfterMs), maxDelayMs);
   }
-  const cap = Math.min(MAX_RETRY_DELAY_MS, INITIAL_RETRY_DELAY_MS * 2 ** (failedAttempt - 1));
+  const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** (failedAttempt - 1));
   return Math.random() * cap;
+}
+
+function evaluateRetryOn(
+  retryOn: RetryOptions['retryOn'],
+  error: unknown,
+  attempt: number,
+): boolean {
+  if (!retryOn) return true;
+  const decision = retryOn(error, attempt);
+  if (typeof decision !== 'boolean') {
+    throw new FacilPayError('The `retryOn` predicate must return a boolean.');
+  }
+  return decision;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -281,25 +461,51 @@ export function isRetryableStatus(status: number, body?: unknown): boolean {
   return false;
 }
 
+type ConcurrencyWaiter = {
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+};
+
 export class HttpClient {
   readonly baseUrl: string;
   readonly version: string;
   readonly timeout: number;
   readonly maxRetries: number;
+  private readonly retryPolicy: Required<
+    Pick<RetryOptions, 'maxRetries' | 'baseDelay' | 'maxDelay'>
+  > &
+    Pick<RetryOptions, 'retryOn'>;
   private readonly apiKey?: string;
+  private readonly apiKeyProvider?: () => string | Promise<string>;
+  private readonly onApiKeyResolved?: (key: string) => void;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultHeaders: Record<string, string>;
   private readonly logger?: Logger;
+  private readonly appInfo?: AppInfo;
 
   constructor(options: HttpClientOptions = {}) {
+    if (options.appInfo) {
+      validateAppInfo(options.appInfo);
+    }
     this.baseUrl = stripTrailingSlashes(options.baseUrl ?? DEFAULT_BASE_URL);
     this.version = options.version ?? VERSION;
     this.timeout = options.timeout ?? DEFAULT_TIMEOUT;
-    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.retryPolicy = {
+      maxRetries: options.retry?.maxRetries ?? options.maxRetries ?? DEFAULT_MAX_RETRIES,
+      baseDelay: options.retry?.baseDelay ?? INITIAL_RETRY_DELAY_MS,
+      maxDelay: options.retry?.maxDelay ?? MAX_RETRY_DELAY_MS,
+      retryOn: options.retry?.retryOn,
+    };
+    this.maxRetries = this.retryPolicy.maxRetries;
     this.apiKey = options.apiKey;
+    this.apiKeyProvider = options.apiKeyProvider;
+    this.onApiKeyResolved = options.onApiKeyResolved;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...options.headers };
     this.logger = options.logger ?? getEnvironmentLogger();
+    this.appInfo = options.appInfo;
   }
 
   private buildHeaders(
@@ -307,18 +513,23 @@ export class HttpClient {
     idempotencyKey?: string,
     correlationId?: string,
     rawBody = false,
+    apiKey?: string,
   ): Record<string, string> {
+    const userAgent = this.appInfo
+      ? `${clientUserAgent(this.version)} ${formatAppInfo(this.appInfo)}`
+      : clientUserAgent(this.version);
     const headers: Record<string, string> = {
       // Raw (FormData/Blob) bodies let `fetch` set the Content-Type so the
       // multipart boundary is correct.
       ...(rawBody ? {} : { 'Content-Type': 'application/json' }),
       Accept: 'application/json',
-      'User-Agent': clientUserAgent(this.version),
-      'X-FacilPay-Client': clientUserAgent(this.version),
+      'User-Agent': userAgent,
+      'X-FacilPay-Client': userAgent,
       ...this.defaultHeaders,
       ...extra,
     };
-    if (this.apiKey) headers.Authorization = `ApiKey ${this.apiKey}`;
+    const resolvedKey = apiKey ?? this.apiKey;
+    if (resolvedKey) headers.Authorization = `ApiKey ${resolvedKey}`;
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
     if (correlationId) {
       for (const key of Object.keys(headers)) {
@@ -337,9 +548,16 @@ export class HttpClient {
     }
   }
 
+  private isRetryableRequest(method: HttpMethod, hasIdempotencyKey: boolean): boolean {
+    return method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || hasIdempotencyKey;
+  }
+
   async request<T = unknown, TBody = unknown>(
     options: RequestOptions<TBody>,
   ): Promise<HttpResponse<T>> {
+    validateRetryOptions(options.maxRetries, options.retry);
+    validateOnResponse(options.onResponse);
+
     const {
       method = 'GET',
       path,
@@ -351,8 +569,14 @@ export class HttpClient {
       signal,
       responseType = 'json',
       timeout = this.timeout,
-      maxRetries = this.maxRetries,
     } = options;
+    const onResponse = options.onResponse ?? this.onResponse;
+    const policy = {
+      maxRetries: options.retry?.maxRetries ?? options.maxRetries ?? this.retryPolicy.maxRetries,
+      baseDelay: options.retry?.baseDelay ?? this.retryPolicy.baseDelay,
+      maxDelay: options.retry?.maxDelay ?? this.retryPolicy.maxDelay,
+      retryOn: options.retry?.retryOn ?? this.retryPolicy.retryOn,
+    };
 
     // Resolve the idempotency key once per logical request so that retries of
     // this call reuse the same key. POST requests get an auto-generated key
@@ -366,51 +590,49 @@ export class HttpClient {
     }
 
     const url = buildUrl(this.baseUrl, path, query);
+    const resolvedApiKey = await this.resolveApiKey();
     const requestHeaders = this.buildHeaders(
       headers,
       idempotencyKey,
       correlationId,
       isRawBody(body),
+      resolvedApiKey,
     );
-    const canRetryRequest = this.isRetryableRequest(method, requestHeaders, idempotencyKey);
+    const configuredIdempotencyKey = [
+      ...Object.entries(this.defaultHeaders),
+      ...Object.entries(headers ?? {}),
+    ].some(([key, value]) => key.toLowerCase() === 'idempotency-key' && value !== '');
+    const canRetryRequest = this.isRetryableRequest(
+      method,
+      providedIdempotencyKey !== undefined || configuredIdempotencyKey,
+    );
     const startedAt = Date.now();
+    let attempt = 1;
 
-    let responseStatus: number | undefined;
-    let requestId: string | undefined;
-    let responseHeaders: Record<string, string> | undefined;
-    let responseBody: unknown;
-
-    try {
-      const response = await this.fetchImpl(url, {
-        method,
-        headers: requestHeaders,
-        body: serializeBody(body),
-        signal: controller.signal,
-      });
-
-      responseStatus = response.status;
-      responseHeaders = responseHeadersToObject(response.headers);
-      requestId = response.headers.get('x-request-id') ?? undefined;
-      const correlationId = response.headers.get('x-correlation-id') ?? undefined;
-      responseBody = await this.parseBody(response, responseType);
-
-      if (!response.ok) {
-        throw createApiError(response.status, {
-          body: responseBody,
-          requestId,
-          correlationId,
-          retryAfter: parseRetryAfter(response.headers),
-        });
+    while (true) {
+      const controller = new AbortController();
+      let timedOut = false;
+      const onExternalAbort = (): void => controller.abort();
+      if (signal?.aborted) {
+        controller.abort();
+      } else {
+        signal?.addEventListener('abort', onExternalAbort, { once: true });
       }
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeout);
       const cleanupAttempt = (): void => {
         clearTimeout(timer);
-        if (signal) signal.removeEventListener('abort', onExternalAbort);
+        signal?.removeEventListener('abort', onExternalAbort);
       };
 
       let responseStatus: number | undefined;
       let requestId: string | undefined;
       let responseHeaders: Record<string, string> | undefined;
       let responseBody: unknown;
+      let retryAfterMs: number | undefined;
+      let responseHookFailed = false;
 
       try {
         const response = await this.fetchImpl(url, {
@@ -425,26 +647,42 @@ export class HttpClient {
         requestId = response.headers.get('x-request-id') ?? undefined;
         const responseCorrelationId = response.headers.get('x-correlation-id') ?? undefined;
         responseBody = await this.parseBody(response, responseType);
+        retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+        const rateLimit = parseRateLimitHeaders(response.headers);
+        const httpResponse: HttpResponse<T> = {
+          data: responseBody as T,
+          status: response.status,
+          headers: response.headers,
+          requestId,
+          correlationId: responseCorrelationId,
+          rateLimit,
+        };
+        if (onResponse) {
+          try {
+            await onResponse(httpResponse);
+          } catch (error) {
+            responseHookFailed = true;
+            throw error;
+          }
+        }
 
         if (!response.ok) {
-          if (
-            attempt <= maxRetries &&
-            canRetryRequest &&
-            isRetryableStatus(response.status, responseBody)
-          ) {
-            const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
-            const delayMs = getRetryDelayMs(attempt, retryAfterMs);
-            cleanupAttempt();
-            await sleep(delayMs, signal);
-            continue;
+          const message = extractErrorMessage(responseBody, response.status);
+          if (response.status === 429) {
+            throw new FacilPayRateLimitError(message, {
+              body: responseBody,
+              requestId,
+              correlationId: responseCorrelationId,
+              retryAfter: retryAfterMs === undefined ? undefined : retryAfterMs / 1000,
+              rateLimit,
+            });
           }
-          throw new FacilPayError(
-            `Request failed with status ${response.status}`,
-            response.status,
-            responseBody,
+          throw new FacilPayAPIError(message, {
+            status: response.status,
+            body: responseBody,
             requestId,
-            responseCorrelationId,
-          );
+            correlationId: responseCorrelationId,
+          });
         }
 
         this.logRequest('debug', {
@@ -458,11 +696,34 @@ export class HttpClient {
           request: { headers: requestHeaders, body },
           response: { headers: responseHeaders, body: responseBody },
         });
-        const data = responseBody as T;
         cleanupAttempt();
-        return { data, status: response.status, headers: response.headers, requestId, correlationId: responseCorrelationId };
+        return httpResponse;
       } catch (error) {
-        if (error instanceof FacilPayError) {
+        if (responseHookFailed) {
+          cleanupAttempt();
+          throw error;
+        }
+        if (error instanceof FacilPayAPIError) {
+          let shouldRetry = false;
+          if (!signal?.aborted && attempt <= policy.maxRetries && canRetryRequest) {
+            try {
+              shouldRetry = policy.retryOn
+                ? evaluateRetryOn(policy.retryOn, error, attempt)
+                : isRetryableStatus(error.status, error.body);
+            } catch (retryError) {
+              cleanupAttempt();
+              throw retryError;
+            }
+          }
+          if (shouldRetry) {
+            cleanupAttempt();
+            await sleep(
+              getRetryDelayMs(attempt, retryAfterMs, policy.baseDelay, policy.maxDelay),
+              signal,
+            );
+            attempt += 1;
+            continue;
+          }
           this.logRequest('error', {
             method,
             path,
@@ -478,16 +739,29 @@ export class HttpClient {
           cleanupAttempt();
           throw error;
         }
+
         const abortedByCaller =
           signal?.aborted === true ||
           (error instanceof Error && error.name === 'AbortError' && !timedOut);
-        if (!abortedByCaller && attempt <= maxRetries && canRetryRequest) {
-          // Network error or client-side timeout: safe to retry with backoff.
-          const delayMs = getRetryDelayMs(attempt);
+        let shouldRetry = false;
+        if (!abortedByCaller && attempt <= policy.maxRetries && canRetryRequest) {
+          try {
+            shouldRetry = policy.retryOn ? evaluateRetryOn(policy.retryOn, error, attempt) : true;
+          } catch (retryError) {
+            cleanupAttempt();
+            throw retryError;
+          }
+        }
+        if (shouldRetry) {
           cleanupAttempt();
-          await sleep(delayMs, signal);
+          await sleep(
+            getRetryDelayMs(attempt, undefined, policy.baseDelay, policy.maxDelay),
+            signal,
+          );
+          attempt += 1;
           continue;
         }
+
         this.logRequest('error', {
           method,
           path,
@@ -498,21 +772,34 @@ export class HttpClient {
           requestId,
           request: { headers: requestHeaders, body },
           response: { headers: responseHeaders, body: responseBody },
-          error: error instanceof Error ? error.message : String(error),
+          error: connectionError.message,
         });
         cleanupAttempt();
         if (timedOut) {
-          throw new FacilPayConnectionError(`Request timed out after ${timeout}ms`, error);
+          throw new FacilPayTimeoutError(timeout, error);
         }
         if (error instanceof Error && error.name === 'AbortError') {
-          throw new FacilPayConnectionError('Request was aborted', error);
+          throw new FacilPayAbortError(error);
         }
         throw new FacilPayConnectionError('Network request failed', error);
       }
     }
+
+    // Should be unreachable, but keeps TS happy.
+    throw (lastError instanceof Error
+      ? lastError
+      : new FacilPayConnectionError('Request failed'));
+  }
+
+  /** Makes a request that resolves to its body and supports `.withResponse()`. */
+  requestData<T = unknown, TBody = unknown>(
+    options: RequestOptions<TBody>,
+  ): ResponsePromise<T> {
+    return createResponsePromise(this.request<T, TBody>(options));
   }
 
   private async parseBody(response: Response, responseType: ResponseType): Promise<unknown> {
+    if (responseType === 'stream') return response.body;
     if (responseType === 'arrayBuffer') return response.arrayBuffer();
     if (responseType === 'text') return response.text();
     const text = await response.text();
@@ -521,6 +808,113 @@ export class HttpClient {
       return JSON.parse(text);
     } catch {
       return text;
+    }
+  }
+
+  /**
+   * Sends a request and returns the response body as a stream without buffering it.
+   *
+   * Error responses are read and thrown as {@link FacilPayError}. The timeout
+   * (defaulting to the client timeout) applies until the response headers are
+   * received; after that the timer is cleared so large bodies can be consumed
+   * without being cut off. An explicit `signal` aborts the request/stream at any
+   * time.
+   */
+  async requestStream<TBody = unknown>(
+    options: RequestOptions<TBody>,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const {
+      method = 'GET',
+      path,
+      query,
+      body,
+      headers,
+      idempotencyKey: providedIdempotencyKey,
+      correlationId,
+      signal,
+      timeout = this.timeout,
+    } = options;
+
+    let idempotencyKey: string | undefined;
+    if (providedIdempotencyKey !== undefined) {
+      idempotencyKey = validateIdempotencyKey(providedIdempotencyKey);
+    } else if (method === 'POST') {
+      idempotencyKey = generateIdempotencyKey();
+    }
+
+    const url = buildUrl(this.baseUrl, path, query);
+    const requestHeaders = this.buildHeaders(
+      headers,
+      idempotencyKey,
+      correlationId,
+      isRawBody(body),
+    );
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = timeout > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeout)
+      : undefined;
+    const onExternalAbort = (): void => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const response = await this.fetchImpl(url, {
+        method,
+        headers: requestHeaders,
+        body: serializeBody(body),
+        signal: controller.signal,
+      });
+
+      if (timer) clearTimeout(timer);
+
+      if (!response.ok) {
+        const requestId = response.headers.get('x-request-id') ?? undefined;
+        const responseCorrelationId = response.headers.get('x-correlation-id') ?? undefined;
+        const responseBody = await this.parseBody(response, 'json');
+        throw createApiError(response.status, {
+          body: responseBody,
+          requestId,
+          correlationId: responseCorrelationId,
+          retryAfter: parseRetryAfter(response.headers),
+        });
+      }
+
+      if (!response.body) {
+        throw new FacilPayConnectionError('Streaming response body is not available');
+      }
+
+      // Do not log or consume the response body for streams.
+      this.logRequest('debug', {
+        method,
+        path,
+        query,
+        status: response.status,
+        requestId: response.headers.get('x-request-id') ?? undefined,
+        request: { headers: requestHeaders, body: isRawBody(body) ? '[stream/body]' : body },
+        response: { headers: responseHeadersToObject(response.headers), body: '[stream]' },
+      });
+
+      return response.body as ReadableStream<Uint8Array>;
+    } catch (error) {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+      if (error instanceof FacilPayError) throw error;
+      if (timedOut) {
+        throw new FacilPayConnectionError(`Request timed out after ${timeout}ms`, error);
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new FacilPayConnectionError('Request was aborted', error);
+      }
+      throw new FacilPayConnectionError('Network request failed', error);
+    } finally {
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
     }
   }
 
@@ -539,81 +933,90 @@ export class HttpClient {
   }
 
   /** `GET` helper that resolves with the unwrapped response body. */
-  async get<T>(
+  get<T>(
     path: string,
     options: Omit<RequestOptions, 'method' | 'path' | 'body' | 'query'> & {
       query?: QueryParams;
       params?: object;
     } = {},
-  ): Promise<T> {
-    const response = await this.request<T>({ ...this.unwrapOptions(options), method: 'GET', path });
-    return response.data;
+  ): ResponsePromise<T> {
+    return createResponsePromise(
+      this.request<T>({ ...this.unwrapOptions(options), method: 'GET', path }),
+    );
   }
 
   /** `POST` helper that resolves with the unwrapped response body. */
-  async post<T, TBody = unknown>(
+  post<T, TBody = unknown>(
     path: string,
     body?: TBody,
     options: Omit<RequestOptions, 'method' | 'path' | 'body' | 'query'> & {
       query?: QueryParams;
       params?: object;
     } = {},
-  ): Promise<T> {
-    const response = await this.request<T, TBody>({
-      ...this.unwrapOptions(options),
-      method: 'POST',
-      path,
-      body,
-    });
-    return response.data;
+  ): ResponsePromise<T> {
+    return createResponsePromise(
+      this.request<T, TBody>({
+        ...this.unwrapOptions(options),
+        method: 'POST',
+        path,
+        body,
+      }),
+    );
   }
 
   /** `PUT` helper that resolves with the unwrapped response body. */
-  async put<T, TBody = unknown>(
+  put<T, TBody = unknown>(
     path: string,
     body?: TBody,
     options: Omit<RequestOptions, 'method' | 'path' | 'body' | 'query'> & {
       query?: QueryParams;
       params?: object;
     } = {},
-  ): Promise<T> {
-    const response = await this.request<T, TBody>({
-      ...this.unwrapOptions(options),
-      method: 'PUT',
-      path,
-      body,
-    });
-    return response.data;
+  ): ResponsePromise<T> {
+    return createResponsePromise(
+      this.request<T, TBody>({
+        ...this.unwrapOptions(options),
+        method: 'PUT',
+        path,
+        body,
+      }),
+    );
   }
 
   /** `PATCH` helper that resolves with the unwrapped response body. */
-  async patch<T, TBody = unknown>(
+  patch<T, TBody = unknown>(
     path: string,
     body?: TBody,
     options: Omit<RequestOptions, 'method' | 'path' | 'body' | 'query'> & {
       query?: QueryParams;
       params?: object;
     } = {},
-  ): Promise<T> {
-    const response = await this.request<T, TBody>({
-      ...this.unwrapOptions(options),
-      method: 'PATCH',
-      path,
-      body,
-    });
-    return response.data;
+  ): ResponsePromise<T> {
+    return createResponsePromise(
+      this.request<T, TBody>({
+        ...this.unwrapOptions(options),
+        method: 'PATCH',
+        path,
+        body,
+      }),
+    );
   }
 
   /** `DELETE` helper that resolves with the unwrapped response body. */
-  async delete<T>(
+  delete<T>(
     path: string,
     options: Omit<RequestOptions, 'method' | 'path' | 'body' | 'query'> & {
       query?: QueryParams;
       params?: object;
     } = {},
-  ): Promise<T> {
-    const response = await this.request<T>({ ...this.unwrapOptions(options), method: 'DELETE', path });
-    return response.data;
+  ): ResponsePromise<T> {
+    return createResponsePromise(
+      this.request<T>({
+        ...this.unwrapOptions(options),
+        method: 'DELETE',
+        path,
+      }),
+    );
   }
 
   /**
@@ -628,17 +1031,18 @@ export class HttpClient {
       params?: object;
     } = {},
   ): PagePromise<T> {
-    const { page: _initialPage, limit = 20, ...restParams } = (params ?? {}) as {
+    const { page: startPage, limit = 20, ...restParams } = (params ?? {}) as {
       page?: number;
       limit?: number;
     } & Record<string, unknown>;
-    void _initialPage;
     const base = this.unwrapOptions(options);
-    return paginate<T>((page) =>
-      this.get<PageEnvelope<T>>(path, {
-        ...base,
-        query: { ...base.query, ...(restParams as QueryParams), page, limit },
-      }),
+    return paginate<T>(
+      (page) =>
+        this.get<PageEnvelope<T>>(path, {
+          ...base,
+          query: { ...base.query, ...(restParams as QueryParams), page, limit },
+        }),
+      startPage ?? 1,
     );
   }
 }

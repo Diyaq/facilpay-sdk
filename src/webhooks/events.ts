@@ -1,6 +1,6 @@
 import type { Dispute } from '../resources/disputes';
 import type { StellarTransaction } from '../resources/stellar';
-import type { Payment, Refund } from '../types';
+import type { Payment, Refund, StringMetadata } from '../types';
 
 /** A Stellar multisig transaction payload delivered via webhook. */
 export type MultisigTransaction = StellarTransaction;
@@ -34,23 +34,23 @@ export interface WebhookEnvelope<TType extends string, TData> {
  * {@link WebhookEventType} and `CreateWebhookParams.events` derive from this
  * map, so subscribing to an event and typing a delivery can never drift apart.
  */
-export interface WebhookEventCatalog {
-  'payment.created': Payment;
-  'payment.completed': Payment;
-  'payment.failed': Payment;
-  'payment.expired': Payment;
-  'payment.split_processed': Payment;
-  'payment_link.created': PaymentLink;
-  'payment_link.paid': PaymentLink;
-  'payment_link.expired': PaymentLink;
+export interface WebhookEventCatalog<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
+  'payment.created': Payment<TMeta>;
+  'payment.completed': Payment<TMeta>;
+  'payment.failed': Payment<TMeta>;
+  'payment.expired': Payment<TMeta>;
+  'payment.split_processed': Payment<TMeta>;
+  'payment_link.created': PaymentLink<TMeta>;
+  'payment_link.paid': PaymentLink<TMeta>;
+  'payment_link.expired': PaymentLink<TMeta>;
   'refund.issued': Refund;
   'dispute.opened': Dispute;
   'dispute.updated': Dispute;
   'dispute.closed': Dispute;
-  'recurring_payment.created': RecurringPayment;
-  'recurring_payment.charged': RecurringPayment;
-  'recurring_payment.failed': RecurringPayment;
-  'recurring_payment.cancelled': RecurringPayment;
+  'recurring_payment.created': RecurringPayment<TMeta>;
+  'recurring_payment.charged': RecurringPayment<TMeta>;
+  'recurring_payment.failed': RecurringPayment<TMeta>;
+  'recurring_payment.cancelled': RecurringPayment<TMeta>;
   'transaction.multisig_required': MultisigTransaction;
   'transaction.multisig_completed': MultisigTransaction;
   test: TestEventData;
@@ -65,7 +65,7 @@ export interface TestEventData {
 }
 
 /** A payment link payload delivered via webhook. */
-export interface PaymentLink {
+export interface PaymentLink<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
   id: string;
   url: string;
   amount: string;
@@ -73,10 +73,11 @@ export interface PaymentLink {
   status: 'active' | 'paid' | 'expired';
   createdAt: string;
   expiresAt?: string;
+  metadata?: TMeta;
 }
 
 /** A recurring payment schedule payload delivered via webhook. */
-export interface RecurringPayment {
+export interface RecurringPayment<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
   id: string;
   paymentId: string;
   amount: string;
@@ -84,37 +85,43 @@ export interface RecurringPayment {
   interval: 'daily' | 'weekly' | 'monthly' | 'yearly';
   status: 'active' | 'paused' | 'cancelled' | 'completed';
   nextChargeAt?: string;
+  metadata?: TMeta;
   createdAt: string;
 }
 
-export type PaymentCreatedEvent = WebhookEnvelope<'payment.created', Payment>;
-export type PaymentCompletedEvent = WebhookEnvelope<'payment.completed', Payment>;
-export type PaymentFailedEvent = WebhookEnvelope<'payment.failed', Payment>;
-export type PaymentExpiredEvent = WebhookEnvelope<'payment.expired', Payment>;
-export type PaymentSplitProcessedEvent = WebhookEnvelope<'payment.split_processed', Payment>;
-export type PaymentLinkCreatedEvent = WebhookEnvelope<'payment_link.created', PaymentLink>;
-export type PaymentLinkPaidEvent = WebhookEnvelope<'payment_link.paid', PaymentLink>;
-export type PaymentLinkExpiredEvent = WebhookEnvelope<'payment_link.expired', PaymentLink>;
+export type PaymentCreatedEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  WebhookEnvelope<'payment.created', Payment<TMeta>>;
+export type PaymentCompletedEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  WebhookEnvelope<'payment.completed', Payment<TMeta>>;
+export type PaymentFailedEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  WebhookEnvelope<'payment.failed', Payment<TMeta>>;
+export type PaymentExpiredEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  WebhookEnvelope<'payment.expired', Payment<TMeta>>;
+export type PaymentSplitProcessedEvent<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> = WebhookEnvelope<'payment.split_processed', Payment<TMeta>>;
+export type PaymentLinkCreatedEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  WebhookEnvelope<'payment_link.created', PaymentLink<TMeta>>;
+export type PaymentLinkPaidEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  WebhookEnvelope<'payment_link.paid', PaymentLink<TMeta>>;
+export type PaymentLinkExpiredEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  WebhookEnvelope<'payment_link.expired', PaymentLink<TMeta>>;
 export type RefundIssuedEvent = WebhookEnvelope<'refund.issued', Refund>;
 export type DisputeOpenedEvent = WebhookEnvelope<'dispute.opened', Dispute>;
 export type DisputeUpdatedEvent = WebhookEnvelope<'dispute.updated', Dispute>;
 export type DisputeClosedEvent = WebhookEnvelope<'dispute.closed', Dispute>;
-export type RecurringPaymentCreatedEvent = WebhookEnvelope<
-  'recurring_payment.created',
-  RecurringPayment
->;
-export type RecurringPaymentChargedEvent = WebhookEnvelope<
-  'recurring_payment.charged',
-  RecurringPayment
->;
-export type RecurringPaymentFailedEvent = WebhookEnvelope<
-  'recurring_payment.failed',
-  RecurringPayment
->;
-export type RecurringPaymentCancelledEvent = WebhookEnvelope<
-  'recurring_payment.cancelled',
-  RecurringPayment
->;
+export type RecurringPaymentCreatedEvent<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> = WebhookEnvelope<'recurring_payment.created', RecurringPayment<TMeta>>;
+export type RecurringPaymentChargedEvent<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> = WebhookEnvelope<'recurring_payment.charged', RecurringPayment<TMeta>>;
+export type RecurringPaymentFailedEvent<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> = WebhookEnvelope<'recurring_payment.failed', RecurringPayment<TMeta>>;
+export type RecurringPaymentCancelledEvent<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> = WebhookEnvelope<'recurring_payment.cancelled', RecurringPayment<TMeta>>;
 export type TransactionMultisigRequiredEvent = WebhookEnvelope<
   'transaction.multisig_required',
   MultisigTransaction
@@ -130,23 +137,23 @@ export type TestEvent = WebhookEnvelope<'test', TestEventData>;
  *
  * `switch (event.type)` narrows `event.data` automatically.
  */
-export type FacilPayEvent =
-  | PaymentCreatedEvent
-  | PaymentCompletedEvent
-  | PaymentFailedEvent
-  | PaymentExpiredEvent
-  | PaymentSplitProcessedEvent
-  | PaymentLinkCreatedEvent
-  | PaymentLinkPaidEvent
-  | PaymentLinkExpiredEvent
+export type FacilPayEvent<TMeta extends StringMetadata<TMeta> = Record<string, string>> =
+  | PaymentCreatedEvent<TMeta>
+  | PaymentCompletedEvent<TMeta>
+  | PaymentFailedEvent<TMeta>
+  | PaymentExpiredEvent<TMeta>
+  | PaymentSplitProcessedEvent<TMeta>
+  | PaymentLinkCreatedEvent<TMeta>
+  | PaymentLinkPaidEvent<TMeta>
+  | PaymentLinkExpiredEvent<TMeta>
   | RefundIssuedEvent
   | DisputeOpenedEvent
   | DisputeUpdatedEvent
   | DisputeClosedEvent
-  | RecurringPaymentCreatedEvent
-  | RecurringPaymentChargedEvent
-  | RecurringPaymentFailedEvent
-  | RecurringPaymentCancelledEvent
+  | RecurringPaymentCreatedEvent<TMeta>
+  | RecurringPaymentChargedEvent<TMeta>
+  | RecurringPaymentFailedEvent<TMeta>
+  | RecurringPaymentCancelledEvent<TMeta>
   | TransactionMultisigRequiredEvent
   | TransactionMultisigCompletedEvent
   | TestEvent;
@@ -159,9 +166,7 @@ export type FacilPayEvent =
  * - `payment.refunded` -> `refund.issued`
  * - `dispute.created` -> `dispute.opened`
  */
-export type DeprecatedWebhookEventType =
-  | 'payment.refunded'
-  | 'dispute.created';
+export type DeprecatedWebhookEventType = 'payment.refunded' | 'dispute.created';
 
 /**
  * Type guard narrowing a {@link FacilPayEvent} to a specific event type.
@@ -172,9 +177,12 @@ export type DeprecatedWebhookEventType =
  * }
  * ```
  */
-export function isEventType<TType extends WebhookEventType>(
-  event: FacilPayEvent,
+export function isEventType<
+  TType extends WebhookEventType,
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+>(
+  event: FacilPayEvent<TMeta>,
   type: TType,
-): event is Extract<FacilPayEvent, { type: TType }> {
+): event is Extract<FacilPayEvent<TMeta>, { type: TType }> {
   return event.type === type;
 }
