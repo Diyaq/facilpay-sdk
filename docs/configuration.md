@@ -33,6 +33,7 @@ const facilpay = new FacilPay({
 | `headers`         | `Record<string, string>` | `{}`                                     | `{ 'X-Correlation-Id': 'checkout' }`        |
 | `logger`          | `Logger`                 | `console` when `FACILPAY_LOG=debug`, else none | `console`                             |
 | `checkoutBaseUrl` | `string`                 | `''` (relative links)                    | `'https://pay.facilpay.io'`                 |
+| `appInfo`         | `{ name: string; version?: string; url?: string }` | `undefined` | `{ name: 'my-plugin', version: '1.0.0' }`   |
 
 ### `apiKey`
 
@@ -143,6 +144,27 @@ before they reach the logger.
 The base URL for hosted payment-link checkout pages, used by
 `facilpay.paymentLinks.checkoutUrl()`. Defaults to `''`, which produces
 relative links.
+
+### `appInfo`
+
+Identifies a plugin or integration built on top of the SDK. When set, the value
+is appended to the `User-Agent` and `X-FacilPay-Client` headers sent with every
+request (for example `facilpay-sdk-js/0.1.0 (node) my-plugin/1.0.0`).
+
+```ts
+const facilpay = new FacilPay({
+  apiKey: 'fp_test_...',
+  appInfo: {
+    name: 'my-plugin',
+    version: '1.0.0',
+    url: 'https://example.com/my-plugin',
+  },
+});
+```
+
+`name` is required. `version` and `url` are optional. Values that would produce
+invalid HTTP headers (such as line breaks) are rejected with a `FacilPayError`.
+The value is preserved by `facilpay.withOptions()`.
 
 ## Environment variables
 

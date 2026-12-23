@@ -1,5 +1,7 @@
 import { FacilPayValidationError } from '../errors';
+import { normalizeDateFilter } from './date-filters';
 import type { HttpClient, RequestOptions } from '../http';
+import type { PagePromise } from '../core/pagination';
 import type { Payment, Refund } from '../types';
 
 /**
@@ -7,7 +9,7 @@ import type { Payment, Refund } from '../types';
  *
  * Mirrors the API `CreatePaymentDto`.
  */
-export interface CreatePaymentParams {
+export interface CreatePaymentParams<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
   /** Amount in the smallest currency unit, must be >= 0.01. */
   amount: number;
   /** ISO 4217 currency code (exactly 3 characters). */
@@ -23,7 +25,7 @@ export interface CreatePaymentParams {
   /** Email of the payer. */
   payerEmail?: string;
   /** Arbitrary key/value metadata (max 20 entries, values max 500 characters). */
-  metadata?: Record<string, string>;
+  metadata?: TMeta;
   /** Lifetime of the payment in seconds. */
   expiresIn?: number;
   /** Identifier of the payment link this payment originates from. */
@@ -58,8 +60,8 @@ export interface RefundPaymentDto {
 /** Filters accepted by {@link Payments.list}. */
 export interface ListPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   page?: number;
   limit?: number;
   sortBy?: string;
@@ -69,8 +71,8 @@ export interface ListPaymentsParams {
 /** Filters accepted by {@link Payments.export}. */
 export interface ExportPaymentsParams {
   status?: string;
-  from?: string;
-  to?: string;
+  from?: string | Date;
+  to?: string | Date;
   merchantId?: string;
 }
 
@@ -107,23 +109,27 @@ export interface PaymentInvoice {
 }
 
 /** Result of a single item in a bulk create request. */
-export interface BulkCreatePaymentResult {
+export interface BulkCreatePaymentResult<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   /** Index of the item in the original request payload. */
   index: number;
   /** Whether the item was created successfully. */
   success: boolean;
   /** The created payment when `success` is true. */
-  payment?: Payment;
+  payment?: Payment<TMeta>;
   /** Error message when `success` is false. */
   error?: string;
 }
 
 /** Response returned by {@link Payments.createBulk}. */
-export interface BulkCreatePaymentsResponseDto {
+export interface BulkCreatePaymentsResponseDto<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> {
   /** Successfully created payments. */
-  successes: BulkCreatePaymentResult[];
+  successes: BulkCreatePaymentResult<TMeta>[];
   /** Items that failed to be created. */
-  failures: BulkCreatePaymentResult[];
+  failures: BulkCreatePaymentResult<TMeta>[];
 }
 
 /** Options accepted by {@link Payments.getQrCode}. */
@@ -136,6 +142,8 @@ export interface GetQrCodeOptions {
 export interface PaymentsRequestOptions extends BaseRequestOptions {
   /** When true, sends the `x-test-mode: true` header. */
   testMode?: boolean;
+  /** Maximum number of payments per bulk request. Defaults to 100. */
+  batchSize?: number;
 }
 
 /**
@@ -143,6 +151,8 @@ export interface PaymentsRequestOptions extends BaseRequestOptions {
  *
  * Exposed as `facilpay.payments`.
  */
+const DEFAULT_BULK_BATCH_SIZE = 100;
+
 export class Payments {
   constructor(private readonly http: HttpClient) {}
 
@@ -170,9 +180,12 @@ export class Payments {
    * });
    * ```
    */
-  create(params: CreatePaymentParams, options?: PaymentsRequestOptions): Promise<Payment> {
+  create<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    params: CreatePaymentParams<TMeta>,
+    options?: PaymentsRequestOptions,
+  ): ResponsePromise<Payment<TMeta>> {
     validateCreatePaymentParams(params);
-    return this.http.post<Payment>('/v1/payments', params, withTestMode(options));
+    return this.http.post<Payment<TMeta>>('/v1/payments', params, withTestMode(options));
   }
 
   /**
@@ -191,8 +204,11 @@ export class Payments {
    * const payment = await facilpay.payments.retrieve('pay_123');
    * ```
    */
-  retrieve(id: string, options?: PaymentsRequestOptions): Promise<Payment> {
-    return this.http.get<Payment>(
+  retrieve<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: PaymentsRequestOptions,
+  ): ResponsePromise<Payment<TMeta>> {
+    return this.http.get<Payment<TMeta>>(
       `/v1/payments/${encodeURIComponent(id)}`,
       withTestMode(options),
     );
@@ -201,26 +217,39 @@ export class Payments {
   /**
    * List payments with optional filters.
    *
+   * Returns a page that is also an `AsyncIterable`: `await` it for the first
+   * page, or use `for await` to iterate every payment across all pages.
+   *
    * `GET /v1/payments`
    *
    * @param params - Optional status, date range, paging and sorting filters.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
-   * @returns A page of payments.
+   * @returns A page of payments that can be iterated across all pages.
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    *
    * @example
    * ```ts
    * const page = await facilpay.payments.list({ status: 'succeeded', limit: 20 });
+   * for await (const payment of facilpay.payments.list({ status: 'succeeded' })) {
+   *   console.log(payment.id);
+   * }
    * ```
    */
-  list(
+  list<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
     params?: ListPaymentsParams,
     options?: PaymentsRequestOptions,
   ): Promise<Paginated<Payment>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<Paginated<Payment>>(
       '/v1/payments',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
   }
 
@@ -240,8 +269,11 @@ export class Payments {
    * const payment = await facilpay.payments.cancel('pay_123');
    * ```
    */
-  cancel(id: string, options?: PaymentsRequestOptions): Promise<Payment> {
-    return this.http.post<Payment>(
+  cancel<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+    id: string,
+    options?: PaymentsRequestOptions,
+  ): ResponsePromise<Payment<TMeta>> {
+    return this.http.post<Payment<TMeta>>(
       `/v1/payments/${encodeURIComponent(id)}/cancel`,
       {},
       withTestMode(options),
@@ -270,7 +302,7 @@ export class Payments {
     id: string,
     params?: RefundPaymentDto,
     options?: PaymentsRequestOptions,
-  ): Promise<Refund> {
+  ): ResponsePromise<Refund> {
     if (params?.amount !== undefined && params.amount <= 0) {
       throw new FacilPayValidationError('Refund amount must be greater than 0');
     }
@@ -296,10 +328,52 @@ export class Payments {
     params?: ExportPaymentsParams,
     options?: PaymentsRequestOptions,
   ): Promise<string> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
     return this.http.get<string>(
       '/v1/payments/export',
-      params ? { ...withTestMode(options), params: { ...params } } : withTestMode(options),
+      normalized ? { ...withTestMode(options), params: { ...normalized } } : withTestMode(options),
     );
+  }
+
+  /**
+   * Stream a CSV export of payments without buffering the full response.
+   *
+   * The timeout applies until response headers are received; once streaming
+   * begins the timer is cleared so large exports can be consumed. Pass
+   * `options.signal` to cancel the stream at any time.
+   *
+   * `GET /v1/payments/export`
+   *
+   * @param params - Optional status, date range and merchant filters.
+   * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
+   * @returns A readable byte stream of the CSV payload.
+   * @throws {FacilPayAPIError} When the API rejects the request.
+   * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
+   */
+  exportStream(
+    params?: ExportPaymentsParams,
+    options?: PaymentsRequestOptions,
+  ): Promise<ReadableStream<Uint8Array>> {
+    const normalized = params
+      ? {
+          ...params,
+          from: normalizeDateFilter('from', params.from),
+          to: normalizeDateFilter('to', params.to),
+        }
+      : undefined;
+    const base = withTestMode(options);
+    return this.http.requestStream({
+      method: 'GET',
+      path: '/v1/payments/export',
+      ...base,
+      query: normalized ? ({ ...normalized } as any) : undefined,
+    });
   }
 
   /**
@@ -313,7 +387,7 @@ export class Payments {
    * @throws {FacilPayAPIError} When the payment does not exist (`404`) or the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  timeline(id: string, options?: PaymentsRequestOptions): Promise<PaymentTimeline> {
+  timeline(id: string, options?: PaymentsRequestOptions): ResponsePromise<PaymentTimeline> {
     return this.http.get<PaymentTimeline>(
       `/v1/payments/${encodeURIComponent(id)}/timeline`,
       withTestMode(options),
@@ -331,7 +405,7 @@ export class Payments {
    * @throws {FacilPayAPIError} When the payment does not exist (`404`) or the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  invoice(id: string, options?: PaymentsRequestOptions): Promise<PaymentInvoice> {
+  invoice(id: string, options?: PaymentsRequestOptions): ResponsePromise<PaymentInvoice> {
     return this.http.post<PaymentInvoice>(
       `/v1/payments/${encodeURIComponent(id)}/invoice`,
       {},
@@ -350,7 +424,7 @@ export class Payments {
    * @throws {FacilPayAPIError} When the invoice does not exist (`404`) or the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  publicInvoice(token: string, options?: PaymentsRequestOptions): Promise<PaymentInvoice> {
+  publicInvoice(token: string, options?: PaymentsRequestOptions): ResponsePromise<PaymentInvoice> {
     return this.http.get<PaymentInvoice>(
       `/v1/payments/invoices/${encodeURIComponent(token)}`,
       withTestMode(options),
@@ -359,6 +433,10 @@ export class Payments {
 
   /**
    * Create multiple payments in a single request.
+   *
+   * Large inputs are split into batches. Each batch is sent as a separate
+   * request with its own idempotency key (derived from the caller's key when
+   * provided).
    *
    * `POST /v1/payments/bulk`
    *
@@ -369,18 +447,60 @@ export class Payments {
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  createBulk(
+  async createBulk(
     payments: CreatePaymentParams[],
     options?: PaymentsRequestOptions,
-  ): Promise<BulkCreatePaymentsResponseDto> {
+  ): ResponsePromise<BulkCreatePaymentsResponseDto<TMeta>> {
     for (const params of payments) {
       validateCreatePaymentParams(params);
     }
-    return this.http.post<BulkCreatePaymentsResponseDto>(
-      '/v1/payments/bulk',
-      { payments },
-      withTestMode(options),
-    );
+    if (payments.length === 0) {
+      return { successes: [], failures: [] };
+    }
+
+    const batchSize = options?.batchSize ?? DEFAULT_BULK_BATCH_SIZE;
+    if (!Number.isInteger(batchSize) || batchSize <= 0) {
+      throw new FacilPayValidationError('batchSize must be a positive integer');
+    }
+
+    const successes: BulkCreatePaymentResult[] = [];
+    const failures: BulkCreatePaymentResult[] = [];
+    const baseOptions = withTestMode(options);
+    const baseIdempotencyKey = (options as { idempotencyKey?: string } | undefined)?.idempotencyKey;
+
+    const totalBatches = Math.ceil(payments.length / batchSize);
+    for (let offset = 0; offset < payments.length; offset += batchSize) {
+      const batch = payments.slice(offset, offset + batchSize);
+      const batchIndex = Math.floor(offset / batchSize);
+      const batchOptions = {
+        ...baseOptions,
+        ...(baseIdempotencyKey
+          ? { idempotencyKey: totalBatches === 1 ? baseIdempotencyKey : `${baseIdempotencyKey}-${batchIndex}` }
+          : {}),
+      };
+
+      try {
+        const result = await this.http.post<BulkCreatePaymentsResponseDto>(
+          '/v1/payments/bulk',
+          { payments: batch },
+          batchOptions,
+        );
+        for (const item of result.successes ?? []) {
+          successes.push({ ...item, index: item.index + offset });
+        }
+        for (const item of result.failures ?? []) {
+          failures.push({ ...item, index: item.index + offset });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        for (let i = 0; i < batch.length; i++) {
+          failures.push({ index: offset + i, success: false, error: message });
+        }
+        break;
+      }
+    }
+
+    return { successes, failures };
   }
 
   /**
@@ -398,7 +518,7 @@ export class Payments {
     id: string,
     qrOptions?: GetQrCodeOptions,
     options?: PaymentsRequestOptions,
-  ): Promise<ArrayBuffer> {
+  ): ResponsePromise<ArrayBuffer> {
     return this.http.get<ArrayBuffer>(
       `/v1/payments/${encodeURIComponent(id)}/qr-code`,
       qrOptions ? { ...withTestMode(options), params: { ...qrOptions } } : withTestMode(options),
@@ -406,7 +526,7 @@ export class Payments {
   }
 }
 
-function withTestMode(options?: PaymentsRequestOptions): RequestOptions {
+function withTestMode(options?: PaymentsRequestOptions): BaseRequestOptions {
   if (!options?.testMode) {
     return options ?? {};
   }
@@ -416,7 +536,9 @@ function withTestMode(options?: PaymentsRequestOptions): RequestOptions {
   };
 }
 
-function validateCreatePaymentParams(params: CreatePaymentParams): void {
+function validateCreatePaymentParams<TMeta extends StringMetadata<TMeta>>(
+  params: CreatePaymentParams<TMeta>,
+): void {
   if (typeof params.amount !== 'number' || Number.isNaN(params.amount) || params.amount < 0.01) {
     throw new FacilPayValidationError('amount must be a number >= 0.01');
   }
@@ -433,7 +555,9 @@ function validateCreatePaymentParams(params: CreatePaymentParams): void {
     }
     for (const [, value] of entries) {
       if (typeof value !== 'string' || value.length > 500) {
-        throw new FacilPayValidationError('metadata values must be strings of at most 500 characters');
+        throw new FacilPayValidationError(
+          'metadata values must be strings of at most 500 characters',
+        );
       }
     }
   }

@@ -1,4 +1,4 @@
-import { HttpClient, type HttpClientOptions } from './core/http';
+import { HttpClient, validateAppInfo, type HttpClientOptions } from './core/http';
 import { FacilPayError } from './core/errors';
 import { ApiKeysResource } from './resources/api-keys';
 import { CurrenciesResource } from './resources/currencies';
@@ -13,20 +13,21 @@ import { WebhooksResource } from './resources/webhooks';
 
 export type FacilPayEnvironment = 'test' | 'live';
 
-export type ApiKeyProvider = () => string | Promise<string>;
+export interface AppInfo {
+  name: string;
+  version?: string;
+  url?: string;
+}
 
-export interface FacilPayOptions extends Omit<HttpClientOptions, 'apiKey' | 'apiKeyProvider'> {
-  /**
-   * API key string, or a provider function returning a key. When a function
-   * is used, the key is resolved per request and concurrent requests share one
-   * pending lookup. The resolved key must start with `fp_test_` or `fp_live_`.
-   */
-  apiKey?: string | ApiKeyProvider;
+export interface FacilPayOptions extends HttpClientOptions {
+  apiKey?: string;
   /**
    * Base URL for hosted payment-link checkout pages, used by
    * `paymentLinks.checkoutUrl()`. Defaults to `''` (relative links).
    */
   checkoutBaseUrl?: string;
+  /** Identifies a plugin/integration built on top of the SDK. */
+  appInfo?: AppInfo;
 }
 
 /**
@@ -37,9 +38,11 @@ export interface FacilPayOptions extends Omit<HttpClientOptions, 'apiKey' | 'api
 export interface FacilPayOverrideOptions {
   timeout?: number;
   maxRetries?: number;
-  totalTimeout?: number;
-  apiKey?: string | ApiKeyProvider;
+  retry?: RetryOptions;
+  onResponse?: OnResponse;
+  apiKey?: string;
   headers?: Record<string, string>;
+  appInfo?: AppInfo;
 }
 
 const TEST_KEY_PREFIX = 'fp_test_';
@@ -81,7 +84,7 @@ export function detectEnvironment(apiKey: string): FacilPayEnvironment {
 }
 
 function validateOptions(options: FacilPayOptions): void {
-  const { timeout, maxRetries, totalTimeout, baseUrl } = options;
+  const { timeout, baseUrl } = options;
 
   if (timeout !== undefined) {
     if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
@@ -91,13 +94,7 @@ function validateOptions(options: FacilPayOptions): void {
     }
   }
 
-  if (maxRetries !== undefined) {
-    if (typeof maxRetries !== 'number' || !Number.isInteger(maxRetries) || maxRetries < 0) {
-      throw new FacilPayError(
-        `Invalid \`maxRetries\` option: expected a non-negative integer, received ${String(maxRetries)}.`,
-      );
-    }
-  }
+  validateRetryOptions(options.maxRetries, options.retry);
 
   if (totalTimeout !== undefined) {
     if (typeof totalTimeout !== 'number' || !Number.isFinite(totalTimeout) || totalTimeout <= 0) {
@@ -142,6 +139,10 @@ function validateOptions(options: FacilPayOptions): void {
     throw new FacilPayError(
       'No `fetch` implementation found. This runtime does not provide a global `fetch`; pass one via the `fetch` option (e.g. `new FacilPay({ fetch: nodeFetch })`) or upgrade to Node.js 18+.',
     );
+  }
+
+  if (options.appInfo !== undefined) {
+    validateAppInfo(options.appInfo);
   }
 }
 
@@ -231,8 +232,20 @@ export class FacilPay {
     if (overrides.timeout !== undefined) {
       nextOptions.timeout = overrides.timeout;
     }
+    if (overrides.retry !== undefined) {
+      nextOptions.retry = { ...this.#options.retry, ...overrides.retry };
+    }
+    if (overrides.onResponse !== undefined) {
+      nextOptions.onResponse = overrides.onResponse;
+    }
     if (overrides.maxRetries !== undefined) {
       nextOptions.maxRetries = overrides.maxRetries;
+      if (
+        overrides.retry?.maxRetries === undefined &&
+        nextOptions.retry?.maxRetries !== undefined
+      ) {
+        nextOptions.retry = { ...nextOptions.retry, maxRetries: overrides.maxRetries };
+      }
     }
     if (overrides.totalTimeout !== undefined) {
       nextOptions.totalTimeout = overrides.totalTimeout;
@@ -245,6 +258,9 @@ export class FacilPay {
         ...this.#options.headers,
         ...overrides.headers,
       };
+    }
+    if (overrides.appInfo !== undefined) {
+      nextOptions.appInfo = overrides.appInfo;
     }
 
     return new FacilPay(nextOptions);
@@ -260,8 +276,8 @@ export class FacilPay {
     );
   }
 
-  async request<T>(options: Parameters<HttpClient['request']>[0]): Promise<T> {
-    return (await this.http.request<T>(options)).data;
+  request<T>(options: RequestOptions): ResponsePromise<T> {
+    return this.http.requestData<T>(options);
   }
 
   toString(): string {

@@ -1,5 +1,6 @@
 import { FacilPayValidationError } from '../core/errors';
 import type { BaseRequestOptions, HttpClient } from '../core/http';
+import { normalizeDateFilter } from './date-filters';
 
 /** A single Stellar balance entry. */
 export interface StellarBalance {
@@ -40,9 +41,9 @@ export interface ListStellarTransactionsParams {
   /** Filter by asset code. */
   assetCode?: string;
   /** ISO 8601 lower bound. */
-  from?: string;
+  from?: string | Date;
   /** ISO 8601 upper bound. */
-  to?: string;
+  to?: string | Date;
   page?: number;
   limit?: number;
 }
@@ -143,7 +144,7 @@ export class Stellar {
    * const balances = await facilpay.stellar.balances();
    * ```
    */
-  balances(options?: StellarRequestOptions): Promise<StellarBalance[]> {
+  balances(options?: StellarRequestOptions): ResponsePromise<StellarBalance[]> {
     return this.http.get<StellarBalance[]>('/v1/stellar/balances', withTestMode(options));
   }
 
@@ -162,7 +163,7 @@ export class Stellar {
    * const assets = await facilpay.stellar.assets();
    * ```
    */
-  assets(options?: StellarRequestOptions): Promise<StellarAsset[]> {
+  assets(options?: StellarRequestOptions): ResponsePromise<StellarAsset[]> {
     return this.http.get<StellarAsset[]>('/v1/stellar/assets', withTestMode(options));
   }
 
@@ -183,7 +184,7 @@ export class Stellar {
    * await facilpay.stellar.addTrustline({ assetCode: 'USDC', issuer: 'G...' });
    * ```
    */
-  addTrustline(params: TrustlineParams, options?: StellarRequestOptions): Promise<void> {
+  addTrustline(params: TrustlineParams, options?: StellarRequestOptions): ResponsePromise<void> {
     validateTrustlineParams(params);
     return this.http.post<void>('/v1/stellar/assets/trustline', params, withTestMode(options));
   }
@@ -205,7 +206,7 @@ export class Stellar {
    * await facilpay.stellar.removeTrustline({ assetCode: 'USDC', issuer: 'G...' });
    * ```
    */
-  removeTrustline(params: TrustlineParams, options?: StellarRequestOptions): Promise<void> {
+  removeTrustline(params: TrustlineParams, options?: StellarRequestOptions): ResponsePromise<void> {
     validateTrustlineParams(params);
     return this.http.delete<void>('/v1/stellar/assets/trustline', {
       ...withTestMode(options),
@@ -216,27 +217,64 @@ export class Stellar {
   /**
    * List Stellar transactions.
    *
+   * Returns a promise for the first page's transactions that is also an
+   * `AsyncIterable`, so you can iterate every transaction across all pages
+   * with `for await`.
+   *
    * `GET /v1/stellar/transactions`
    *
    * @param params - Optional status, asset, date range and paging filters.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
-   * @returns The matching transactions.
+   * @returns The first page of matching transactions; iterate with `for await` for all pages.
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    *
    * @example
    * ```ts
-   * const transactions = await facilpay.stellar.transactions({ status: 'pending' });
+   * for await (const tx of facilpay.stellar.transactions({ status: 'pending' })) {
+   *   console.log(tx.id);
+   * }
    * ```
    */
   transactions(
     params?: ListStellarTransactionsParams,
     options?: StellarRequestOptions,
-  ): Promise<StellarTransaction[]> {
-    return this.http.get<StellarTransaction[]>('/v1/stellar/transactions', {
-      ...withTestMode(options),
-      params,
-    });
+  ): Promise<StellarTransaction[]> & AsyncIterable<StellarTransaction> {
+    const limit = params?.limit ?? 20;
+    const startPage = params?.page ?? 1;
+    const normalized = {
+      ...(params ?? {}),
+      from: normalizeDateFilter('from', params?.from),
+      to: normalizeDateFilter('to', params?.to),
+    };
+
+    const fetchPage = (page: number): Promise<StellarTransaction[]> =>
+      this.http.get<StellarTransaction[]>('/v1/stellar/transactions', {
+        ...withTestMode(options),
+        params: { ...normalized, page, limit },
+      });
+
+    const firstPage = fetchPage(startPage);
+
+    const iterable: AsyncIterable<StellarTransaction> = {
+      async *[Symbol.asyncIterator]() {
+        let page = startPage;
+        // Always yield the first fetched page; then continue until a short page.
+        let items = await firstPage;
+        while (true) {
+          for (const item of items) {
+            yield item;
+          }
+          if (items.length < limit) {
+            return;
+          }
+          page += 1;
+          items = await fetchPage(page);
+        }
+      },
+    };
+
+    return Object.assign(firstPage, iterable);
   }
 
   /**
@@ -263,7 +301,7 @@ export class Stellar {
     id: string,
     params: SignTransactionParams,
     options?: StellarRequestOptions,
-  ): Promise<StellarTransaction> {
+  ): ResponsePromise<StellarTransaction> {
     if (!id || typeof id !== 'string') {
       throw new FacilPayValidationError('`id` is required.');
     }
@@ -292,7 +330,7 @@ export class Stellar {
    * const { mode } = await facilpay.stellar.mode();
    * ```
    */
-  mode(options?: StellarRequestOptions): Promise<StellarMode> {
+  mode(options?: StellarRequestOptions): ResponsePromise<StellarMode> {
     return this.http.get<StellarMode>('/v1/stellar/mode', withTestMode(options));
   }
 
@@ -319,7 +357,7 @@ export class Stellar {
   fundTestnet(
     params: FundTestnetParams,
     options?: StellarRequestOptions,
-  ): Promise<FundTestnetResponse> {
+  ): ResponsePromise<FundTestnetResponse> {
     if (this.apiKey && this.apiKey.startsWith(LIVE_KEY_PREFIX)) {
       throw new FacilPayValidationError(
         '`fundTestnet` is only available with a test key; live keys cannot fund testnet accounts.',

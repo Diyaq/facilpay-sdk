@@ -165,4 +165,13 @@ describe('SettlementsResource', () => {
       status: 404,
     });
   });
+
+  it('list honours a starting page and continues from there', async () => {
+    const settlements = createResource();
+    const seen: string[] = [];
+    for await (const settlement of settlements.list({ page: 2, limit: 2 })) {
+      seen.push(settlement.id);
+    }
+    expect(seen).toEqual(['stl_3']);
+  });
 });

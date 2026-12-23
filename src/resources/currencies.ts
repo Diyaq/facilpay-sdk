@@ -1,4 +1,4 @@
-import type { HttpClient } from '../core/http';
+import type { HttpClient, ResponsePromise } from '../core/http';
 import type { ResourceRequestOptions } from './request-options';
 
 /** A currency or payment asset supported by FacilPay. */
@@ -28,7 +28,7 @@ export class CurrenciesResource {
    *
    * `GET /v1/currencies`
    */
-  list(options?: ResourceRequestOptions): Promise<Currency[]> {
+  list(options?: ResourceRequestOptions): ResponsePromise<Currency[]> {
     return this.http.get<Currency[]>('/v1/currencies', options);
   }
 }
