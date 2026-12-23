@@ -18,7 +18,7 @@ import { ContractSigningError } from './signer';
 import type { ContractSigner, SignAndSubmitOptions } from './signer';
 import type { ContractEvent, ContractEventOptions } from './events';
 
-export interface EscrowContractOptions {
+export interface EscrowContractOptions extends ContractBuildOptions {
   contractId: string;
   network?: FacilPayNetwork;
   rpcUrl?: string;

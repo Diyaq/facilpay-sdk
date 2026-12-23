@@ -1,11 +1,14 @@
 export { PaymentContract, FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
 export type {
+  BuildTransactionOptions,
   CancelPaymentParams,
+  ContractBuildOptions,
   CreatePaymentParams,
   FacilPayNetwork,
   Payment,
   PaymentContractOptions,
   PayInstallmentParams,
+  SubmitOptions,
   SubmitResult,
 } from './payment';
 export { subscribeToContractEvents, parseContractEvent } from './events';

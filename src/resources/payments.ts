@@ -137,6 +137,8 @@ export interface GetQrCodeOptions {
 export interface PaymentsRequestOptions extends BaseRequestOptions {
   /** When true, sends the `x-test-mode: true` header. */
   testMode?: boolean;
+  /** Maximum number of payments per bulk request. Defaults to 100. */
+  batchSize?: number;
 }
 
 /**
@@ -144,6 +146,8 @@ export interface PaymentsRequestOptions extends BaseRequestOptions {
  *
  * Exposed as `facilpay.payments`.
  */
+const DEFAULT_BULK_BATCH_SIZE = 100;
+
 export class Payments {
   constructor(private readonly http: HttpClient) {}
 
@@ -410,6 +414,10 @@ export class Payments {
   /**
    * Create multiple payments in a single request.
    *
+   * Large inputs are split into batches. Each batch is sent as a separate
+   * request with its own idempotency key (derived from the caller's key when
+   * provided).
+   *
    * `POST /v1/payments/bulk`
    *
    * @param payments - Payments to create.
@@ -419,18 +427,60 @@ export class Payments {
    * @throws {FacilPayAPIError} When the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
-  createBulk(
+  async createBulk(
     payments: CreatePaymentParams[],
     options?: PaymentsRequestOptions,
   ): Promise<BulkCreatePaymentsResponseDto> {
     for (const params of payments) {
       validateCreatePaymentParams(params);
     }
-    return this.http.post<BulkCreatePaymentsResponseDto>(
-      '/v1/payments/bulk',
-      { payments },
-      withTestMode(options),
-    );
+    if (payments.length === 0) {
+      return { successes: [], failures: [] };
+    }
+
+    const batchSize = options?.batchSize ?? DEFAULT_BULK_BATCH_SIZE;
+    if (!Number.isInteger(batchSize) || batchSize <= 0) {
+      throw new FacilPayValidationError('batchSize must be a positive integer');
+    }
+
+    const successes: BulkCreatePaymentResult[] = [];
+    const failures: BulkCreatePaymentResult[] = [];
+    const baseOptions = withTestMode(options);
+    const baseIdempotencyKey = (options as { idempotencyKey?: string } | undefined)?.idempotencyKey;
+
+    const totalBatches = Math.ceil(payments.length / batchSize);
+    for (let offset = 0; offset < payments.length; offset += batchSize) {
+      const batch = payments.slice(offset, offset + batchSize);
+      const batchIndex = Math.floor(offset / batchSize);
+      const batchOptions = {
+        ...baseOptions,
+        ...(baseIdempotencyKey
+          ? { idempotencyKey: totalBatches === 1 ? baseIdempotencyKey : `${baseIdempotencyKey}-${batchIndex}` }
+          : {}),
+      };
+
+      try {
+        const result = await this.http.post<BulkCreatePaymentsResponseDto>(
+          '/v1/payments/bulk',
+          { payments: batch },
+          batchOptions,
+        );
+        for (const item of result.successes ?? []) {
+          successes.push({ ...item, index: item.index + offset });
+        }
+        for (const item of result.failures ?? []) {
+          failures.push({ ...item, index: item.index + offset });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        for (let i = 0; i < batch.length; i++) {
+          failures.push({ index: offset + i, success: false, error: message });
+        }
+        break;
+      }
+    }
+
+    return { successes, failures };
   }
 
   /**

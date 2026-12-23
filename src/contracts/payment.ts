@@ -23,7 +23,19 @@ import {
 
 export type FacilPayNetwork = 'mainnet' | 'testnet' | 'futurenet' | 'local';
 
-export interface PaymentContractOptions {
+export interface ContractBuildOptions {
+  /** Transaction fee in stroops. Defaults to '100'. */
+  fee?: string;
+  /** Transaction timeout in seconds. Defaults to 30. */
+  timeoutSeconds?: number;
+}
+
+export interface BuildTransactionOptions extends ContractBuildOptions {
+  /** When false, skip simulation and return the unprepared transaction. Defaults to true. */
+  prepare?: boolean;
+}
+
+export interface PaymentContractOptions extends ContractBuildOptions {
   /** Deployed payment contract id (C...). */
   contractId: string;
   /** Target network. */
@@ -93,6 +105,8 @@ export class PaymentContract {
   readonly network: FacilPayNetwork;
   readonly rpcUrl: string;
   readonly networkPassphrase: string;
+  readonly fee: string;
+  readonly timeoutSeconds: number;
 
   private readonly server: SorobanRpc.Server;
   private readonly contract: Contract;
@@ -102,6 +116,8 @@ export class PaymentContract {
     this.network = options.network;
     this.rpcUrl = options.rpcUrl;
     this.networkPassphrase = options.networkPassphrase ?? NETWORK_PASSPHRASES[options.network];
+    this.fee = validateFee(options.fee ?? DEFAULT_FEE);
+    this.timeoutSeconds = validateTimeoutSeconds(options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
     this.server = new SorobanRpc.Server(this.rpcUrl);
     this.contract = new Contract(this.contractId);
   }
@@ -111,14 +127,19 @@ export class PaymentContract {
     source: string,
     method: string,
     args: xdr.ScVal[],
+    options?: ContractBuildOptions,
   ): Promise<Transaction> {
+    const { fee, timeoutSeconds } = resolveBuildOptions(
+      { fee: this.fee, timeoutSeconds: this.timeoutSeconds },
+      options,
+    );
     const account = await this.server.getAccount(source);
     return new TransactionBuilder(account, {
-      fee: '100',
+      fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(timeoutSeconds)
       .build();
   }
 
@@ -126,11 +147,11 @@ export class PaymentContract {
   private async simulate<T>(source: string, method: string, args: xdr.ScVal[]): Promise<T> {
     const account = new Account(source, '0');
     const tx = new TransactionBuilder(account, {
-      fee: '100',
+      fee: this.fee,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
+      .setTimeout(this.timeoutSeconds)
       .build();
 
     const response = await this.server.simulateTransaction(tx);
@@ -141,6 +162,17 @@ export class PaymentContract {
     return (retval ? scValToNative(retval) : undefined) as T;
   }
 
+  /**
+   * Simulates a built transaction and returns the assembled, ready-to-sign transaction.
+   */
+  async prepare(tx: Transaction): Promise<Transaction> {
+    const response = await this.server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(response)) {
+      throw this.toError(response.error);
+    }
+    return SorobanRpc.assembleTransaction(tx, response).build();
+  }
+
   private toError(raw: string): FacilPayContractError {
     const match = /Error\((?:Contract, )?(\d+)\)/.exec(raw);
     const code = match ? Number(match[1]) : undefined;
@@ -149,29 +181,32 @@ export class PaymentContract {
 
   // --- Customer-facing (unsigned) methods ---
 
-  async createPayment(params: CreatePaymentParams): Promise<Transaction> {
-    return this.buildUnsigned(params.customer, 'create_payment', [
+  async createPayment(params: CreatePaymentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.customer, 'create_payment', [
       new Address(params.customer).toScVal(),
       new Address(params.merchant).toScVal(),
       new Address(params.token).toScVal(),
       toI128(params.amount),
       nativeToScVal(params.expiresAt ?? 0n, { type: 'u64' }),
-    ]);
+    ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async payInstallment(params: PayInstallmentParams): Promise<Transaction> {
-    return this.buildUnsigned(params.payer, 'pay_installment', [
+  async payInstallment(params: PayInstallmentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.payer, 'pay_installment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.payer).toScVal(),
       toI128(params.amount),
-    ]);
+    ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
-  async cancelPayment(params: CancelPaymentParams): Promise<Transaction> {
-    return this.buildUnsigned(params.caller, 'cancel_payment', [
+  async cancelPayment(params: CancelPaymentParams, options?: BuildTransactionOptions): Promise<Transaction> {
+    const tx = await this.buildUnsigned(params.caller, 'cancel_payment', [
       nativeToScVal(params.paymentId, { type: 'u64' }),
       new Address(params.caller).toScVal(),
-    ]);
+    ], options);
+    return options?.prepare === false ? tx : this.prepare(tx);
   }
 
   // --- Read-only methods ---
@@ -246,30 +281,7 @@ export class PaymentContract {
    * Submits a signed transaction and polls until it succeeds or fails.
    * Returns the decoded result and the transaction hash.
    */
-  async submit(signedXdr: string): Promise<SubmitResult> {
-    const tx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
-    const sent = await this.server.sendTransaction(tx);
-
-    if (sent.status === 'ERROR') {
-      throw this.toError(JSON.stringify(sent.errorResult ?? sent.status));
-    }
-
-    let response = await this.server.getTransaction(sent.hash);
-    while (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
-      await sleep(1000);
-      response = await this.server.getTransaction(sent.hash);
-    }
-
-    if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-      throw this.toError(JSON.stringify(response.resultXdr ?? response.status));
-    }
-
-    const success = response as SorobanRpc.Api.GetSuccessfulTransactionResponse;
-    const retval = success.returnValue;
-    return {
-      hash: sent.hash,
-      status: 'SUCCESS',
-      result: retval ? scValToNative(retval) : undefined,
-    };
+  async submit(signedXdr: string, options?: SubmitOptions): Promise<SubmitResult> {
+    return submitSignedTransaction(this.server, signedXdr, this.networkPassphrase, options);
   }
 }
