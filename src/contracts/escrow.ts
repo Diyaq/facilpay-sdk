@@ -3,12 +3,14 @@ import {
   Address,
   Keypair,
   Networks,
+  Operation,
+  SorobanRpc,
   Transaction,
+  TransactionBuilder,
   nativeToScVal,
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
-import type { SorobanRpc } from '@stellar/stellar-sdk';
 import { FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
 import type { FacilPayNetwork, SubmitResult } from './payment';
 
@@ -57,7 +59,7 @@ const ESCROW_ERRORS: Record<number, string> = {
 
 function mapEscrowError(code: number): FacilPayContractError {
   const message = ESCROW_ERRORS[code] ?? FACILPAY_CONTRACT_ERRORS[code] ?? `Escrow contract error ${code}`;
-  return new FacilPayContractError(code, message);
+  return new FacilPayContractError(message, code);
 }
 
 export class EscrowContract {
@@ -92,10 +94,11 @@ export class EscrowContract {
       .build();
   }
 
-  private async simulate(tx: Transaction): Promise<SorobanRpc.SimulateTransactionResponse> {
+  private async simulate(tx: Transaction): Promise<SorobanRpc.Api.SimulateTransactionResponse> {
     const simulation = await this.server.simulateTransaction(tx);
     if (SorobanRpc.Api.isSimulationError(simulation)) {
-      throw new FacilPayContractError(-1, simulation.error);
+      const match = /Error\((?:Contract, )?#?(\d+)\)/.exec(simulation.error);
+      throw match ? mapEscrowError(Number(match[1])) : new FacilPayContractError(simulation.error, -1);
     }
     return simulation;
   }
@@ -108,7 +111,7 @@ export class EscrowContract {
   private async submit(tx: Transaction): Promise<SubmitResult> {
     const response = await this.server.sendTransaction(tx);
     if (response.status === 'ERROR') {
-      throw new FacilPayContractError(-1, 'Transaction submission failed');
+      throw new FacilPayContractError('Transaction submission failed', -1);
     }
     return { hash: response.hash, status: response.status };
   }
@@ -152,7 +155,7 @@ export class EscrowContract {
     const tx = await this.build('get', [nativeToScVal(params.escrowId, { type: 'string' })], this.contractId);
     const simulation = await this.simulate(tx);
     if (!SorobanRpc.Api.isSimulationSuccess(simulation) || !simulation.result) {
-      throw new FacilPayContractError(-1, 'Escrow not found');
+      throw new FacilPayContractError('Escrow not found', -1);
     }
     const raw = scValToNative(simulation.result.retval) as Record<string, unknown>;
     return {

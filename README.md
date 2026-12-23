@@ -46,6 +46,7 @@
 - [Idempotency & Retries](#idempotency--retries)
 - [Pagination](#pagination)
 - [Test Mode](#test-mode)
+- [Going Live](#going-live)
 - [Framework Integrations](#framework-integrations)
 - [API Reference (OpenAPI)](#api-reference-openapi)
 - [Project Structure](#project-structure)
@@ -80,20 +81,20 @@ The SDK wraps all of this in one typed client, so you don't have to write HTTP c
 
 ## Features
 
-- **Typed REST client** for the public `/v1` resources that are currently wired up in `src/`: payments, payment links, refunds, disputes, merchant fees, recurring payments, webhooks, API keys and Stellar balances.
+- **Typed REST client** for the public `/v1` resources that are currently wired up in `src/`: payments (including refunds), payment links, disputes, merchant fees, recurring payments, settlements, currencies, webhooks, API keys and Stellar balances.
 - **API key authentication** with `fp_test_…` / `fp_live_…` keys and automatic environment detection.
 - **Automatic idempotency keys** on payment creation, so a retried request never charges twice.
+- **Automatic retries with exponential backoff** for network errors, timeouts, `408`, `429` and `5xx` responses (configurable with `maxRetries`).
+- **Auto-pagination**: list methods such as `paymentLinks.list()` can be iterated with `for await` across every page.
 - **Webhook signature verification** (HMAC-SHA256, constant-time comparison) plus typed event payloads.
-- **Typed errors** (`FacilPayAuthenticationError`, `FacilPayRateLimitError`, …) carrying the request ID.
+- **Typed errors** (`FacilPayAPIError`, `FacilPayValidationError`, `FacilPayConnectionError`, …), with the request ID on API errors.
 - **Soroban contract bindings** for the `payment`, `escrow` and `refund` contracts, for apps that talk to the chain directly.
 - **Runs anywhere**: Node.js 18+, Bun, Deno, edge runtimes and the browser (publishable-key features only). Uses native `fetch`.
 - **Tree-shakeable ESM + CJS builds** with bundled type declarations.
 
-**Planned** (not yet implemented — see the linked tracking issues):
+**Planned** (not yet implemented — see the linked tracking issue):
 
-- **Retries with exponential backoff** for network errors, `429` and `5xx` responses — [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
-- **Auto-pagination** helpers for list endpoints — [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
-- **Settlements, rates and currencies** resources — [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
+- **Exchange rates** resource (`facilpay.rates`) — [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
 
 ## Installation
 
@@ -152,6 +153,7 @@ const facilpay = new FacilPay({
   apiKey: 'fp_test_...',
   baseUrl: 'https://api.facilpay.io', // override for self-hosted or local (http://localhost:3000)
   timeout: 30_000, // per-request timeout in ms
+  maxRetries: 2, // automatic retries for failed requests (0 disables them)
   fetch: customFetch, // bring your own fetch implementation
   headers: { 'X-Correlation-Id': 'checkout-service' },
   logger: console, // optional debug logging (API keys are redacted)
@@ -163,12 +165,10 @@ const facilpay = new FacilPay({
 | `apiKey`     | `string`                 | —                         | **Required.** Your `fp_test_` or `fp_live_` key |
 | `baseUrl`    | `string`                 | `https://api.facilpay.io` | API origin. `/v1` is appended automatically     |
 | `timeout`    | `number`                 | `30000`                   | Request timeout in milliseconds                 |
+| `maxRetries` | `number`                 | `2`                       | Automatic retries for failed requests           |
 | `fetch`      | `typeof fetch`           | `globalThis.fetch`        | Custom fetch implementation                     |
 | `headers`    | `Record<string, string>` | `{}`                      | Extra headers sent with every request           |
 | `logger`     | `Logger`                 | `undefined`               | Receives request/response debug logs            |
-
-> [!NOTE]
-> `maxRetries` is **planned** and not yet part of the `FacilPay` constructor options — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
 
 See [docs/configuration.md](docs/configuration.md) for the full reference, including environment variables, custom `fetch` for proxies and edge runtimes.
 
@@ -190,12 +190,17 @@ const payment = await facilpay.payments.create({
 // Retrieve a single payment
 const fetched = await facilpay.payments.retrieve(payment.id);
 
+// List payments (one page per call)
+const { data, total } = await facilpay.payments.list({ status: 'COMPLETED', limit: 20 });
+
+// Cancel a payment that has not settled yet
+const cancelled = await facilpay.payments.cancel(payment.id);
+
 // Get a QR code the customer can scan with a Stellar wallet
 const qr = await facilpay.payments.getQrCode(payment.id);
 ```
 
-> [!NOTE]
-> `payments.list` and `payments.retrieve` are **planned** and not yet exported by the SDK — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71). The `payments.create` and `payments.getQrCode` calls above reflect the current surface.
+A payment's `status` is one of `PENDING`, `COMPLETED`, `PARTIALLY_COMPLETED`, `FAILED`, `CANCELLED`, `EXPIRED`, `REFUNDED` or `PARTIALLY_REFUNDED`.
 
 ### Payment Links
 
@@ -211,12 +216,17 @@ console.log(link.url);
 
 ### Refunds
 
+Refunds are issued from the payment. Omit `amount` to refund the full remaining balance.
+
 ```ts
-const refund = await facilpay.refunds.create({
-  paymentId: payment.id,
-  amount: 49.99,
+// Partial refund
+const refund = await facilpay.payments.refund(payment.id, {
+  amount: 10,
   reason: 'Customer request',
 });
+
+// Full refund
+await facilpay.payments.refund(payment.id);
 ```
 
 ### Disputes
@@ -234,64 +244,109 @@ const fees = await facilpay.fees.retrieve();
 ### Recurring Payments
 
 ```ts
-const subscription = await facilpay.recurring.create({
+const subscription = await facilpay.recurringPayments.create({
+  customerId: 'cus_123',
   amount: 9.99,
   currency: 'USD',
-  interval: 'month',
-  payerEmail: 'customer@example.com',
+  interval: 'monthly', // 'daily' | 'weekly' | 'monthly' | 'yearly'
 });
+
+await facilpay.recurringPayments.pause(subscription.id);
+await facilpay.recurringPayments.resume(subscription.id);
+await facilpay.recurringPayments.cancel(subscription.id);
 ```
 
 ### Webhooks
 
-```ts
-import { verifyWebhookSignature } from '@facilpay/sdk';
+Verify the raw request body against the `X-FacilPay-Signature` header before trusting an event. Both helpers throw `FacilPaySignatureVerificationError` when the signature is missing or does not match.
 
-const isValid = verifyWebhookSignature({
-  payload: rawBody,
-  signature: req.headers['facilpay-signature'],
-  secret: process.env.FACILPAY_WEBHOOK_SECRET!,
-});
+```ts
+import { constructEvent, verifySignature, type FacilPayEvent } from '@facilpay/sdk';
+
+const signature = req.headers['x-facilpay-signature'] as string;
+
+// Verify and parse in one step (Node.js and edge runtimes)
+const event = await constructEvent<FacilPayEvent>(
+  rawBody,
+  signature,
+  process.env.FACILPAY_WEBHOOK_SECRET!,
+);
+
+// Or only verify (Node.js): returns true, or throws
+verifySignature(rawBody, signature, process.env.FACILPAY_WEBHOOK_SECRET!);
 ```
+
+See [docs/webhooks.md](docs/webhooks.md) for framework setups, secret rotation and duplicate deliveries.
 
 ### Settlements, Rates & Currencies
 
-> [!NOTE]
-> The `settlements`, `rates` and `currencies` resources are **planned** and not yet implemented in `src/` — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71). The examples below describe the intended API and will not run against the current release.
-
 ```ts
-// Planned — not yet available
-const settlements = await facilpay.settlements.list();
-const rate = await facilpay.rates.retrieve({ from: 'USD', to: 'USDC' });
+// Settlements: iterate every settlement across all pages
+for await (const settlement of facilpay.settlements.list({ status: 'PAID' })) {
+  console.log(settlement.id, settlement.amount, settlement.currency);
+}
+const settlement = await facilpay.settlements.retrieve('stl_123');
+
+// Supported currencies
 const currencies = await facilpay.currencies.list();
 ```
 
+> [!NOTE]
+> The `rates` resource is **planned** and not yet implemented in `src/` — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
+
 ### On-chain Contracts (Soroban)
+
+Requires the `@stellar/stellar-sdk` peer dependency.
 
 ```ts
 import { PaymentContract } from '@facilpay/sdk/contracts';
 
-const contract = new PaymentContract({ /* … */ });
+const contract = new PaymentContract({
+  contractId: 'C...', // deployed payment contract id
+  network: 'testnet', // 'mainnet' | 'testnet' | 'futurenet' | 'local'
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+});
+
+// Unsigned transaction for the customer's wallet to sign
+const tx = await contract.createPayment({
+  customer: 'G...',
+  merchant: 'G...',
+  token: 'C...',
+  amount: 100_0000000n, // i128, 7 decimals
+});
 ```
+
+`EscrowContract` and `RefundContract` are exported from the same entry point. See [docs/contracts.md](docs/contracts.md).
 
 ## Error Handling
 
 ```ts
 import {
-  FacilPayAuthenticationError,
-  FacilPayRateLimitError,
+  FacilPayAPIError,
+  FacilPayConnectionError,
+  FacilPayValidationError,
 } from '@facilpay/sdk';
 
 try {
-  await facilpay.payments.create({ /* … */ });
+  await facilpay.payments.create({ amount: 49.99, currency: 'USD' });
 } catch (err) {
-  if (err instanceof FacilPayAuthenticationError) {
-    // bad or missing API key
-  } else if (err instanceof FacilPayRateLimitError) {
-    // back off and retry
+  if (err instanceof FacilPayValidationError) {
+    // invalid parameters, rejected before any request was sent
+  } else if (err instanceof FacilPayAPIError) {
+    // the API answered with a non-2xx status
+    if (err.status === 401) {
+      // bad or missing API key
+    } else if (err.status === 429) {
+      // rate limited (already retried up to maxRetries)
+    }
+    console.error(err.status, err.requestId);
+  } else if (err instanceof FacilPayConnectionError) {
+    // network failure or timeout (already retried up to maxRetries)
   }
 }
 ```
+
+See [docs/errors.md](docs/errors.md) for the full error hierarchy and status mapping.
 
 ## Idempotency & Retries
 
@@ -304,17 +359,47 @@ await facilpay.payments.create(
 );
 ```
 
-> [!NOTE]
-> Automatic retries with exponential backoff are **planned** and not yet implemented — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71).
+Failed requests are retried automatically with exponential backoff and jitter, up to `maxRetries` times (default `2`). Retries cover network errors, timeouts, `408`, `429`, `5xx` and `409` lock-timeout conflicts. `POST`/`PUT`/`PATCH`/`DELETE` requests are only retried when they carry an `Idempotency-Key`.
+
+```ts
+// Client-wide
+const facilpay = new FacilPay({ apiKey: process.env.FACILPAY_API_KEY!, maxRetries: 3 });
+
+// Per request
+await facilpay.payments.create(
+  { amount: 49.99, currency: 'USD' },
+  { idempotencyKey: 'order_12345', maxRetries: 0 },
+);
+```
 
 ## Pagination
 
-> [!NOTE]
-> Auto-pagination helpers are **planned** and not yet implemented — see [#71](https://github.com/Facil-Pay/facilpay-sdk/issues/71). List endpoints currently return a single page.
+`paymentLinks.list()`, `recurringPayments.list()`, `settlements.list()` and `disputes.list()` return a page that can also be iterated across every page:
+
+```ts
+// Iterate every item, fetching pages as needed
+for await (const link of facilpay.paymentLinks.list({ limit: 50 })) {
+  console.log(link.id);
+}
+
+// Or work page by page
+const page = await facilpay.disputes.list({ status: 'OPENED' });
+console.log(page.data, page.hasMore);
+const next = page.nextPage(); // null on the last page
+
+// Or collect items, with a required safety cap
+const subscriptions = await facilpay.recurringPayments.list().toArray({ limit: 500 });
+```
+
+`payments.list()` returns a single page (`{ data, total, page, limit }`); pass `page` to fetch the next one.
 
 ## Test Mode
 
 Use an `fp_test_` key to hit the Stellar testnet. No real funds move.
+
+## Going Live
+
+Before you switch to an `fp_live_` key, work through the [going-live checklist](docs/going-live.md). It covers live keys, webhooks, idempotency and retries, and Stellar mainnet setup.
 
 ## Framework Integrations
 
@@ -325,7 +410,11 @@ See [docs/](docs/) for framework-specific guides.
 ```text
 src/
   client.ts        # FacilPay client
+  core/            # HTTP transport, retries, errors, pagination
   resources/       # REST resource wrappers
+  webhooks/        # signature verification, event types, handler
+  contracts/       # Soroban bindings (@facilpay/sdk/contracts)
+  types/           # shared API types
   index.ts         # public exports
 ```
 
