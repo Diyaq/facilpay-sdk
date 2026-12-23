@@ -2,13 +2,18 @@ import { FacilPaySignatureVerificationError } from '../errors';
 
 export type WebhookPayload = string | Uint8Array | Buffer;
 
+/** Default timestamp tolerance, in seconds, applied when a header carries `t=`. */
+export const DEFAULT_TOLERANCE_SECONDS = 300;
+
 export interface ConstructEventOptions {
   /**
-   * Maximum allowed age of a signed timestamp, in seconds. Only enforced when
-   * the API includes a signed timestamp in the signature header (tracked
-   * upstream). When omitted, timestamp tolerance is not checked.
+   * Maximum allowed difference, in seconds, between the signed timestamp in a
+   * `t=<ts>,v1=<hex>` header and the current time. Applies in both directions,
+   * so it also bounds clock skew. Defaults to {@link DEFAULT_TOLERANCE_SECONDS}
+   * (300). Pass `false` to turn the check off. Plain hex headers carry no
+   * timestamp and are never checked.
    */
-  tolerance?: number;
+  tolerance?: number | false;
   /**
    * Current time in seconds, used for timestamp tolerance checks. Defaults to
    * `Math.floor(Date.now() / 1000)`. Exposed for deterministic tests.
@@ -48,6 +53,8 @@ function normalizeSecrets(secret: string | string[]): string[] {
 interface ParsedSignature {
   signatures: string[];
   timestamp?: number;
+  /** The `t` value exactly as it appeared in the header; it is part of the signed payload. */
+  rawTimestamp?: string;
 }
 
 function parseSignatureHeader(signature: string): ParsedSignature {
@@ -55,22 +62,25 @@ function parseSignatureHeader(signature: string): ParsedSignature {
     throw new FacilPaySignatureVerificationError('Missing X-FacilPay-Signature header.');
   }
 
-  // Support both the plain hex digest and a `t=<ts>,v1=<hex>` scheme so the
-  // helper is ready for when the API adds a signed timestamp.
+  // Support both the plain hex digest and a `t=<ts>,v1=<hex>` scheme. In the
+  // timestamped scheme the HMAC covers `${t}.${body}`, matching how
+  // facilpay-api builds its signed payload, so `t` cannot be altered.
   if (signature.includes('=')) {
     const parts = signature.split(',');
     const signatures: string[] = [];
     let timestamp: number | undefined;
+    let rawTimestamp: string | undefined;
     for (const part of parts) {
-      const [key, value] = part.split('=', 2).map((p) => p.trim());
+      const [key, value = ''] = part.split('=', 2).map((p) => p.trim());
       if (key === 't') {
         const parsed = Number(value);
-        if (!Number.isFinite(parsed)) {
+        if (value.length === 0 || !Number.isFinite(parsed)) {
           throw new FacilPaySignatureVerificationError(
             'Malformed timestamp in X-FacilPay-Signature header.',
           );
         }
         timestamp = parsed;
+        rawTimestamp = value;
       } else if (key === 'v1' || key === 'v0') {
         signatures.push(value);
       }
@@ -80,7 +90,7 @@ function parseSignatureHeader(signature: string): ParsedSignature {
         'Malformed X-FacilPay-Signature header: no signature value found.',
       );
     }
-    return { signatures, timestamp };
+    return { signatures, timestamp, rawTimestamp };
   }
 
   return { signatures: [signature.trim()] };
@@ -163,15 +173,34 @@ function checkTolerance(
   timestamp: number | undefined,
   options: ConstructEventOptions | undefined,
 ): void {
-  if (timestamp === undefined || options?.tolerance === undefined) {
+  if (timestamp === undefined) {
     return;
   }
-  const now = options.now ?? Math.floor(Date.now() / 1000);
-  if (Math.abs(now - timestamp) > options.tolerance) {
+  const tolerance = options?.tolerance ?? DEFAULT_TOLERANCE_SECONDS;
+  if (tolerance === false) {
+    return;
+  }
+  const now = options?.now ?? Math.floor(Date.now() / 1000);
+  if (Math.abs(now - timestamp) > tolerance) {
     throw new FacilPaySignatureVerificationError(
       'Webhook timestamp is outside the allowed tolerance.',
     );
   }
+}
+
+/**
+ * Build the bytes covered by the HMAC: the raw body for plain hex headers, or
+ * `${t}.${body}` when the header carries a timestamp.
+ */
+function signedPayload(body: Uint8Array, rawTimestamp: string | undefined): Uint8Array {
+  if (rawTimestamp === undefined) {
+    return body;
+  }
+  const prefix = new TextEncoder().encode(`${rawTimestamp}.`);
+  const out = new Uint8Array(prefix.length + body.length);
+  out.set(prefix, 0);
+  out.set(body, prefix.length);
+  return out;
 }
 
 function matchesAny(expected: Uint8Array, candidates: string[]): boolean {
@@ -205,14 +234,15 @@ export function verifySignature(
 ): boolean {
   const body = toBytes(payload);
   const secrets = normalizeSecrets(secret);
-  const { signatures, timestamp } = parseSignatureHeader(signature);
+  const { signatures, timestamp, rawTimestamp } = parseSignatureHeader(signature);
   checkTolerance(timestamp, options);
+  const signed = signedPayload(body, rawTimestamp);
 
   const nodeCrypto = getNodeCrypto();
   if (nodeCrypto) {
     let matched = false;
     for (const s of secrets) {
-      const expected = computeNodeHmac(body, s, nodeCrypto);
+      const expected = computeNodeHmac(signed, s, nodeCrypto);
       if (matchesAny(expected, signatures)) {
         matched = true;
       }
@@ -246,12 +276,13 @@ export async function constructEvent<T = unknown>(
 ): Promise<T> {
   const body = toBytes(payload);
   const secrets = normalizeSecrets(secret);
-  const { signatures, timestamp } = parseSignatureHeader(signature);
+  const { signatures, timestamp, rawTimestamp } = parseSignatureHeader(signature);
   checkTolerance(timestamp, options);
+  const signed = signedPayload(body, rawTimestamp);
 
   let matched = false;
   for (const s of secrets) {
-    const expected = await computeWebHmac(body, s);
+    const expected = await computeWebHmac(signed, s);
     if (matchesAny(expected, signatures)) {
       matched = true;
     }
@@ -264,15 +295,35 @@ export async function constructEvent<T = unknown>(
   return JSON.parse(text) as T;
 }
 
+export interface GenerateTestHeaderOptions {
+  /**
+   * Produce a `t=<timestamp>,v1=<hex>` header signed over `${t}.${body}`.
+   * Pass a Unix time in seconds, or `true` for the current time. When omitted,
+   * a plain hex digest of the body is returned.
+   */
+  timestamp?: number | true;
+}
+
 /**
  * Generate a valid `X-FacilPay-Signature` header value for a payload and secret.
  * Intended for users' own tests.
  */
-export function generateTestHeader(payload: WebhookPayload, secret: string): string {
+export function generateTestHeader(
+  payload: WebhookPayload,
+  secret: string,
+  options?: GenerateTestHeaderOptions,
+): string {
   const body = toBytes(payload);
   const nodeCrypto = getNodeCrypto();
   if (nodeCrypto) {
-    return bytesToHex(computeNodeHmac(body, secret, nodeCrypto));
+    if (options?.timestamp === undefined) {
+      return bytesToHex(computeNodeHmac(body, secret, nodeCrypto));
+    }
+    const t = String(
+      options.timestamp === true ? Math.floor(Date.now() / 1000) : options.timestamp,
+    );
+    const digest = bytesToHex(computeNodeHmac(signedPayload(body, t), secret, nodeCrypto));
+    return `t=${t},v1=${digest}`;
   }
   throw new FacilPaySignatureVerificationError('generateTestHeader requires node:crypto.');
 }

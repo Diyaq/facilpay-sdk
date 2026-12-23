@@ -1,5 +1,6 @@
 import { FacilPaySignatureVerificationError } from '../errors';
 import { constructEvent, type ConstructEventOptions, type WebhookPayload } from './verify';
+import type { WebhookEventStore } from './store';
 import type {
   DisputeOpenedEvent,
   FacilPayEvent,
@@ -77,7 +78,21 @@ export interface WebhookHandlerOptions extends ConstructEventOptions {
    * ```
    */
   on: WebhookHandlerMap;
+
+  /**
+   * Optional duplicate-delivery protection. Before calling your handler, the
+   * event ID is claimed in the store; a delivery whose ID is already claimed is
+   * acknowledged with `200` without calling the handler. If your handler
+   * throws, the claim is released so the API's retry is processed.
+   *
+   * Use {@link MemoryWebhookEventStore} for a single process, or implement
+   * {@link WebhookEventStore} on top of your database or cache when you run
+   * more than one instance.
+   */
+  store?: WebhookEventStore;
 }
+
+type DispatchOutcome = 'bad_signature' | 'ok' | 'duplicate' | 'handler_error';
 
 // ---------------------------------------------------------------------------
 // Shared verification + dispatch
@@ -87,7 +102,7 @@ async function verifyAndDispatch(
   rawBody: WebhookPayload,
   signature: string | null | undefined,
   options: WebhookHandlerOptions,
-): Promise<'bad_signature' | 'ok' | 'handler_error'> {
+): Promise<DispatchOutcome> {
   if (!signature) {
     return 'bad_signature';
   }
@@ -109,12 +124,36 @@ async function verifyAndDispatch(
     | WebhookEventHandler<WebhookEventType>
     | undefined;
 
-  if (handler) {
+  if (!handler) {
+    return 'ok';
+  }
+
+  const store = options.store;
+  const eventId = typeof event.id === 'string' && event.id.length > 0 ? event.id : undefined;
+  if (store && eventId) {
+    let claimed: boolean;
     try {
-      await handler(event as never);
+      claimed = await store.claim(eventId);
     } catch {
+      // The store is unavailable: answer 500 so the delivery is retried later.
       return 'handler_error';
     }
+    if (!claimed) {
+      return 'duplicate';
+    }
+  }
+
+  try {
+    await handler(event as never);
+  } catch {
+    if (store && eventId) {
+      try {
+        await store.release(eventId);
+      } catch {
+        // Nothing more to do: the handler error is what gets reported.
+      }
+    }
+    return 'handler_error';
   }
 
   return 'ok';
@@ -137,6 +176,8 @@ export type FetchWebhookHandler = (request: Request) => Promise<Response>;
  * - Returns `400` when the signature is wrong or the payload was tampered with.
  * - Returns `500` when your handler throws.
  * - Returns `200 { received: true }` on success.
+ * - Returns `200 { received: true, duplicate: true }` without calling your
+ *   handler when `store` already holds the event ID.
  *
  * @example Next.js App Router (`app/api/webhooks/facilpay/route.ts`):
  * ```ts
@@ -191,7 +232,7 @@ export type ExpressWebhookHandler = (
  *
  * - Returns `400` on a missing or invalid signature.
  * - Returns `500` when your handler throws.
- * - Returns `200` on success.
+ * - Returns `200` on success, and for a duplicate when `store` is set.
  *
  * @example
  * ```ts
@@ -233,6 +274,8 @@ export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebho
         return Response.json({ error: 'Invalid webhook signature.' }, { status: 400 });
       case 'handler_error':
         return Response.json({ error: 'Internal server error.' }, { status: 500 });
+      case 'duplicate':
+        return Response.json({ received: true, duplicate: true }, { status: 200 });
       default:
         return Response.json({ received: true }, { status: 200 });
     }
@@ -272,6 +315,9 @@ createWebhookHandler.express = function expressAdapter(
         return;
       case 'handler_error':
         res.status(500).json({ error: 'Internal server error.' });
+        return;
+      case 'duplicate':
+        res.status(200).json({ received: true, duplicate: true });
         return;
       default:
         res.status(200).json({ received: true });

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { createWebhookHandler } from './handler';
 import { generateTestHeader } from './verify';
+import { MemoryWebhookEventStore, type WebhookEventStore } from './store';
 import type { FacilPayEvent, PaymentCompletedEvent, RefundIssuedEvent } from './events';
 
 // ---------------------------------------------------------------------------
@@ -321,6 +322,190 @@ describe('createWebhookHandler.express — Express adapter', () => {
     await handler(req, res, next);
     expect(res.status).toHaveBeenCalledWith(500);
     expect(next).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Duplicate-delivery protection (store option)
+// ---------------------------------------------------------------------------
+
+function makeRequest(body = PAYMENT_COMPLETED_BODY): Request {
+  return new Request('https://example.com/webhooks', {
+    method: 'POST',
+    body,
+    headers: { 'x-facilpay-signature': sign(body) },
+  });
+}
+
+describe('createWebhookHandler — duplicate-delivery protection', () => {
+  it('processes the first delivery and claims its event ID', async () => {
+    const store = new MemoryWebhookEventStore();
+    const claim = vi.spyOn(store, 'claim');
+    const onCompleted = vi.fn();
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store,
+      on: { 'payment.completed': onCompleted },
+    });
+
+    const res = await handler(makeRequest());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true });
+    expect(onCompleted).toHaveBeenCalledOnce();
+    expect(claim).toHaveBeenCalledWith('evt_001');
+  });
+
+  it('returns 200 for a duplicate without calling the handler again', async () => {
+    const onCompleted = vi.fn();
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store: new MemoryWebhookEventStore(),
+      on: { 'payment.completed': onCompleted },
+    });
+
+    await handler(makeRequest());
+    const res = await handler(makeRequest());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, duplicate: true });
+    expect(onCompleted).toHaveBeenCalledOnce();
+  });
+
+  it('processes concurrent duplicates only once', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const onCompleted = vi.fn(() => gate);
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store: new MemoryWebhookEventStore(),
+      on: { 'payment.completed': onCompleted },
+    });
+
+    const pending = Promise.all([handler(makeRequest()), handler(makeRequest()), handler(makeRequest())]);
+    // Let the duplicates reach the store while the first handler is still running.
+    await new Promise((r) => setTimeout(r, 0));
+    release();
+    const responses = await pending;
+
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 200]);
+    const bodies = await Promise.all(responses.map((r) => r.json()));
+    expect(bodies.filter((b) => b.duplicate === true)).toHaveLength(2);
+    expect(onCompleted).toHaveBeenCalledOnce();
+  });
+
+  it('releases the claim when the handler fails so a retry is processed', async () => {
+    const store = new MemoryWebhookEventStore();
+    const releaseSpy = vi.spyOn(store, 'release');
+    const onCompleted = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('DB write failed'))
+      .mockResolvedValueOnce(undefined);
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store,
+      on: { 'payment.completed': onCompleted },
+    });
+
+    const first = await handler(makeRequest());
+    expect(first.status).toBe(500);
+    expect(releaseSpy).toHaveBeenCalledWith('evt_001');
+
+    const retry = await handler(makeRequest());
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ received: true });
+    expect(onCompleted).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns 500 without calling the handler when the store fails', async () => {
+    const store: WebhookEventStore = {
+      claim: vi.fn().mockRejectedValue(new Error('store down')),
+      release: vi.fn(),
+    };
+    const onCompleted = vi.fn();
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store,
+      on: { 'payment.completed': onCompleted },
+    });
+
+    const res = await handler(makeRequest());
+    expect(res.status).toBe(500);
+    expect(onCompleted).not.toHaveBeenCalled();
+  });
+
+  it('does not touch the store for an invalid signature', async () => {
+    const store: WebhookEventStore = { claim: vi.fn(), release: vi.fn() };
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store,
+      on: { 'payment.completed': vi.fn() },
+    });
+
+    const req = new Request('https://example.com/webhooks', {
+      method: 'POST',
+      body: PAYMENT_COMPLETED_BODY,
+      headers: { 'x-facilpay-signature': sign(PAYMENT_COMPLETED_BODY, 'wrong') },
+    });
+    const res = await handler(req);
+    expect(res.status).toBe(400);
+    expect(store.claim).not.toHaveBeenCalled();
+  });
+
+  it('works in the Express adapter', async () => {
+    const onCompleted = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('oops'))
+      .mockResolvedValue(undefined);
+    const handler = createWebhookHandler.express({
+      secret: SECRET,
+      store: new MemoryWebhookEventStore(),
+      on: { 'payment.completed': onCompleted },
+    });
+    const deliver = async () => {
+      const ctx = makeExpressContext(
+        Buffer.from(PAYMENT_COMPLETED_BODY),
+        sign(PAYMENT_COMPLETED_BODY),
+      );
+      await handler(ctx.req, ctx.res, ctx.next);
+      return ctx;
+    };
+
+    // Failed first attempt, successful retry, then a duplicate.
+    expect((await deliver()).res.status).toHaveBeenCalledWith(500);
+    expect((await deliver()).res.status).toHaveBeenCalledWith(200);
+    const duplicate = await deliver();
+    expect(duplicate.res.status).toHaveBeenCalledWith(200);
+    const json = duplicate.statusMock.mock.results[0]?.value.json as ReturnType<typeof vi.fn>;
+    expect(json).toHaveBeenCalledWith({ received: true, duplicate: true });
+    expect(onCompleted).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('MemoryWebhookEventStore', () => {
+  it('forgets claims after the ttl expires', async () => {
+    let now = 0;
+    const store = new MemoryWebhookEventStore({ ttl: 60, now: () => now });
+
+    expect(await store.claim('evt_1')).toBe(true);
+    expect(await store.claim('evt_1')).toBe(false);
+
+    now = 59_999;
+    expect(await store.claim('evt_1')).toBe(false);
+
+    now = 60_000;
+    expect(await store.claim('evt_1')).toBe(true);
+  });
+
+  it('allows a released ID to be claimed again', async () => {
+    const store = new MemoryWebhookEventStore();
+    expect(await store.claim('evt_1')).toBe(true);
+    await store.release('evt_1');
+    expect(await store.claim('evt_1')).toBe(true);
+  });
+
+  it('rejects a non-positive ttl', () => {
+    expect(() => new MemoryWebhookEventStore({ ttl: 0 })).toThrow(RangeError);
   });
 });
 

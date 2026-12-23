@@ -35,12 +35,24 @@ export type {
 } from './core/pagination';
 
 // Webhook verification helpers and signed event types.
-export { Webhooks, constructEvent, generateTestHeader, verifySignature } from './webhooks/verify';
-export type { ConstructEventOptions, WebhookPayload } from './webhooks/verify';
+export {
+  DEFAULT_TOLERANCE_SECONDS,
+  Webhooks,
+  constructEvent,
+  generateTestHeader,
+  verifySignature,
+} from './webhooks/verify';
+export type {
+  ConstructEventOptions,
+  GenerateTestHeaderOptions,
+  WebhookPayload,
+} from './webhooks/verify';
 export { isEventType } from './webhooks/events';
 
 // Framework webhook handler factory (Express, Next.js App Router, Hono, Workers, …).
 export { createWebhookHandler } from './webhooks/handler';
+export { MemoryWebhookEventStore } from './webhooks/store';
+export type { MemoryWebhookEventStoreOptions, WebhookEventStore } from './webhooks/store';
 export type {
   WebhookEventHandler,
   WebhookEventMap,
